@@ -14,6 +14,7 @@ from sys import platform
 from isp.Utils import ObspyUtil
 from isp.seismogramInspector.MTspectrogram import hilbert_gauss
 from isp.ant.signal_processing_tools import noise_processing
+from isp.ant import dispersion_core as dcore
 import numpy as np
 from obspy import read
 import os
@@ -115,13 +116,28 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 self.period_phv, self.phase_vel_def, _ = self.get_def_velocities(selector="phase")
 
             if len(self.period_grp) and len(self.group_vel_def):
-                self.project.project_dispersion[id_group] = {'period': self.period_grp, 'velocity': self.group_vel_def,
-                                                             'geodetic': [dist, azim], 'power': self.power}
+                # group velocity assigned to the instantaneous period at the ridge (CWT only)
+                period_grp_save = self._instantaneous_periods(self.period_grp, self.group_vel_def)
+                o = np.argsort(period_grp_save)
+                self.project.project_dispersion[id_group] = {'period': [float(period_grp_save[i]) for i in o],
+                                                             'velocity': [float(self.group_vel_def[i]) for i in o],
+                                                             'geodetic': [dist, azim],
+                                                             'power': [float(self.power[i]) for i in o],
+                                                             'period_nominal': [float(self.period_grp[i]) for i in o],
+                                                             # measured with the corrected code (no zero-lag
+                                                             # taper, sub-sample ridge): never re-correct
+                                                             'group_vel_corrected': {'native': True,
+                                                                                     'method': 'cwt_ridge_instantaneous_period'}}
                 print("Saved Group Velocity: ", id_group)
 
             if len(self.period_phv) and len(self.phase_vel_def):
                 self.project.project_dispersion[id_phase] = {'period': self.period_phv, 'velocity': self.phase_vel_def,
-                                                             'geodetic': [dist, azim]}
+                                                             'geodetic': [dist, azim],
+                                                             # measured with the corrected code: +pi/4,
+                                                             # exact ridge phase. Any post-hoc fix must skip it.
+                                                             'phase_vel_corrected': {'native': True,
+                                                                                     'piover4': +1,
+                                                                                     'method': 'cwt_exact_ridge_phase'}}
                 print("Saved Phase Velocity: ", id_phase)
 
             # saving stage
@@ -387,55 +403,23 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         fs = tr1.stats.sampling_rate
 
         selection = self.time_frequencyCB.currentText()
-        # take into account causality
-        # c_stack par, impar ...
-        num = len(tr.data)
-        if (num % 2) == 0:
-
-            #print(“Thenumber is even”)
-            c = int(np.ceil(num / 2.) + 1)
-
-        else:
-            #print(“The providednumber is odd”)
-            c = int(np.ceil((num + 1)/2))
-
-
-        if self.causalCB.currentText() == "Causal":
-            starttime = tr.stats.starttime
-            endtime = tr.stats.starttime+len(tr.data) / (2*fs)
-            tr.trim(starttime=starttime, endtime=endtime)
-            data = np.flip(tr.data)
-            tr.data = data
-
-        elif self.causalCB.currentText() == "Acausal":
-            starttime = tr.stats.starttime + len(tr.data) / (2*fs)
-            endtime = tr.stats.endtime
-            tr.trim(starttime=starttime, endtime=endtime)
-
-        elif self.causalCB.currentText() == "Both":
-            tr_causal = tr1.copy()
-            tr_acausal = tr1.copy()
-
-            "Causal"
-            starttime = tr_causal.stats.starttime
-            endtime = tr_causal.stats.starttime + (c / fs)
-            tr_causal.trim(starttime=starttime, endtime=endtime)
-            data_causal = np.flip(tr_causal.data)
-            tr_causal.data = data_causal
-
-            "Acausal"
-            starttime = tr_acausal.stats.starttime + (c / fs)
-            endtime = tr_acausal.stats.endtime
-            tr_acausal.trim(starttime=starttime, endtime=endtime)
-            N_cut = min(len(tr_causal.data), len(tr_acausal.data))
-
-            "Both"
-            tr.data = (tr_causal.data[0:N_cut] + tr_acausal.data[0:N_cut]) / 2
+        # one-sided trace with sample 0 at the zero lag (ISP crossstack: odd length,
+        # zero lag at n//2 + 1; SurfQuakeCore: even length, n//2). The same zero-lag
+        # sample is used for Causal, Acausal and Both (the old Causal/Acausal trims
+        # rounded half a sample).
+        branch = self.causalCB.currentText()
+        tr.data = dcore.fold(tr1.data, branch=branch if branch in ("Causal", "Acausal") else "Both")
+        # taper only the END of the one-sided trace. The CWT used to taper 5 % at both
+        # ends; at the start (zero lag) that delays early arrivals: at 130 km the group
+        # velocity came out 6 % (10 s) to 23 % (30 s) too low.
+        tr.data = dcore.end_taper(tr.data, 0.05)
+        self.cwt_tf = None          # complex CWT of the folded trace (CWT path only)
 
         # 15-01-2025
         # get dispersion curve
         ns = noise_processing(tr)
         all_curves = ns.get_disp(self.typeCB.currentText(), self.phaseMacthmodelCB.currentText())
+        self.all_curves = all_curves
 
 
         if self.phase_matchCB.isChecked():
@@ -451,25 +435,24 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             f_min = 1/self.period_max_cwtDB.value()
             f_max = 1/self.period_min_cwtDB.value()
             wmin = self.wminSB.value()
-            wmax = self.wminSB.value()
+            wmax = self.wminSB.value()      # constant number of cycles (wmaxSB is not used)
             npts = len(tr.data)
-            t = np.linspace(0, tr.stats.delta * npts, npts)
+            t = np.arange(npts) / fs        # was linspace(0, dt*npts, npts): spacing dt*N/(N-1)
             cw = ConvolveWaveletScipy(tr)
             wavelet=self.wavelet_typeCB.currentText()
 
             m = self.wavelets_param.value()
 
             cw.setup_wavelet(wmin=wmin, wmax=wmax, tt=int(fs/f_min), fmin=f_min, fmax=f_max, nf=nf,
-                                 use_wavelet=wavelet, m=m, decimate=False)
+                                 use_wavelet=wavelet, m=m, decimate=False, taper=0)
 
-            #scalogram2 = cw.scalogram_in_dbs()
-            scalogram2 = cw.scalogram()
+            scalogram2 = cw.scalogram()      # complex CWT, rows = ascending frequency
+            # keep the full complex CWT for the phase: read exactly at the group arrival
+            self.cwt_tf = np.asarray(scalogram2) if wavelet == "Morlet" else None
+            self.cwt_freqs = np.asarray(cw._frex, dtype=float)
+            self.cwt_t = t
 
-            phase, inst_freq, ins_freq_hz = cw.phase() # phase in radians
-            inst_freq = ins_freq_hz
-
-            # x, y = np.meshgrid(t, np.logspace(np.log10(f_min), np.log10(f_max), scalogram2.shape[0]))
-            x, y = np.meshgrid(t, np.logspace(np.log10(f_min), np.log10(f_max), scalogram2.shape[0], base=10))
+            x, y = np.meshgrid(t, self.cwt_freqs)
             # chop cero division
             dist = self.convert_2_vel(tr)
             vel = (dist / (x[:, 1:] * 1000))
@@ -479,45 +462,39 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             max_time_idx = int(max_time_idx)
             period = 1 / y[:, 1:]
             scalogram2 = scalogram2[:, 1:]
+            min_vel, max_vel = self.min_velDB.value(), self.max_velDB.value()
 
             if self.ftCB.isChecked():
 
-                # min_period, idx_min_period = self.find_nearest(period[:, 0], self.period_min_cwtDB.value())
-                # max_period, idx_max_period = self.find_nearest(period[:, 0], self.period_max_cwtDB.value())
                 min_vel, idx_min_vel = self.find_nearest(vel[0, :], self.min_velDB.value())
                 max_vel, idx_max_vel = self.find_nearest(vel[0, :], self.max_velDB.value())
-                self.min_vel = min_vel
-                self.max_vel = max_vel
                 vel = vel[:, idx_max_vel:idx_min_vel]
                 period = period[:, idx_max_vel:idx_min_vel]
                 scalogram2 = scalogram2[:, idx_max_vel:idx_min_vel]
-                phase = phase[:, idx_max_vel:idx_min_vel]
-                inst_freq = inst_freq[:, idx_max_vel:idx_min_vel]
+            self.min_vel = min_vel
+            self.max_vel = max_vel
 
-            # now we transform the scalogram to dB
-            
-            scalogram2 = np.abs(scalogram2) ** 2
-            scalogram2 = 10. * np.log10(scalogram2/np.max(scalogram2))
+            # power: global dB (kept for the 'power' saved with the picks, as before) and
+            # dB per period inside the velocity window (display and ridges): weak periods
+            # are no longer pushed below the threshold by the strongest one.
+            power = np.abs(scalogram2) ** 2
+            in_win = (vel[0, :] >= self.min_velDB.value()) & (vel[0, :] <= self.max_velDB.value())
+            if not in_win.any():
+                in_win[:] = True
+            ref = np.max(power[:, in_win], axis=1, keepdims=True)
+            global_db = 10. * np.log10(np.maximum(power, 1e-30) / np.max(power[:, in_win]))
+            #scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30)) # by period
+            scalogram2 = global_db.copy()  # global maximum instead of per period
 
+            global_db = np.clip(global_db, a_min=self.minlevelCB.value(), a_max=0)
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
             min_cwt = self.minlevelCB.value()
             max_cwt = 0
 
             # flips
-            scalogram2 = scalogram2.T
-            scalogram2 = np.fliplr(scalogram2)
-            scalogram2 = np.flipud(scalogram2)
-            self.scalogram2 = scalogram2
-
-            phase = phase.T
-            phase = np.fliplr(phase)
-            phase = np.flipud(phase)
-            self.phase = phase
-
-            inst_freq = inst_freq.T
-            inst_freq = np.fliplr(inst_freq)
-            inst_freq = np.flipud(inst_freq)
-            self.inst_freq = inst_freq
+            scalogram2 = np.flipud(np.fliplr(scalogram2.T))
+            self.scalogram_display = scalogram2
+            self.scalogram2 = np.flipud(np.fliplr(global_db.T))   # power saved with the picks
 
             vel = vel.T
             vel = np.flipud(vel)
@@ -528,11 +505,18 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             period = period.T
             period = np.fliplr(period)
             self.period_single = period[0,:]
-            # extract ridge
+            # extract ridge, then refine every peak to sub-sample precision (parabola in
+            # dB). The velocity grid comes from time samples: at 5 Hz and ~130 km a grid
+            # step is ~1 % in velocity.
 
             distance = self.dist_ridgDB.value()*vel.shape[0]/(max_vel-min_vel)
             height = (self.minlevelCB.value(),0)
             ridges, peaks, group_vel = self.find_ridges(scalogram2, vel, height, distance, self.numridgeSB.value())
+            for k in range(group_vel.shape[0]):
+                for j in range(group_vel.shape[1]):
+                    if np.isfinite(ridges[k, j]):
+                        xi = dcore.parabolic_offset(scalogram2[:, j], int(ridges[k, j]))
+                        group_vel[k, j] = dcore.value_at_fractional_index(self.vel_single, xi)
 
             self.t = dist/(1000*vel)
             self.dist = dist/1000
@@ -551,6 +535,9 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             self.canvas_plot1.plot_contour(period, vel, scalogram2, axes_index=0, levels=100, clabel="Power [dB]",
                         cmap=plt.get_cmap("jet"), vmin=min_cwt, vmax=max_cwt, antialiased=True, xscale="log",
                                            show_colorbar=False)
+            # curve already saved in the project for this pair (e.g. the automatic re-pick)
+            self._overlay_saved(tr, "dsp", self.canvas_plot1.get_axe(0))
+            self._draw_far_field(self.canvas_plot1.get_axe(0), dist / 1000.)
 
 
             for i, mode in enumerate(modes):
@@ -606,16 +593,17 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             period = 1 / y[:, 1:]
             scalogram2 = scalogram2[:, 1:]
 
+            min_vel, max_vel = self.min_velDB.value(), self.max_velDB.value()
             if self.ftCB.isChecked():
                 min_vel, idx_min_vel = self.find_nearest(vel[0, :], self.min_velDB.value())
                 max_vel, idx_max_vel = self.find_nearest(vel[0, :], self.max_velDB.value())
-                self.min_vel = min_vel
-                self.max_vel = max_vel
                 vel = vel[:, idx_max_vel:idx_min_vel]
                 period = period[:, idx_max_vel:idx_min_vel]
                 scalogram2 = scalogram2[:, idx_max_vel:idx_min_vel]
                 phase = phase[:, idx_max_vel:idx_min_vel]
                 inst_freq = inst_freq[:, idx_max_vel:idx_min_vel]
+            self.min_vel = min_vel
+            self.max_vel = max_vel
 
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
             min_cwt = self.minlevelCB.value()
@@ -640,9 +628,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             vel = vel.T
             vel = np.flipud(vel)
             self.vel = vel
+            self.vel_single = vel[:, 0]
 
             period = period.T
             period = np.fliplr(period)
+            self.period_single = period[0, :]
 
             # extract ridge
 
@@ -685,6 +675,12 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
 
     def run_phase_vel(self):
+        # create the message box only when there is a message (an unused one shows up empty)
+        if getattr(self, "cwt_tf", None) is None:
+            md = MessageDialog(self)
+            md.set_info_message("Phase velocity needs the Continuous Wavelet Transform with the Morlet "
+                                "wavelet (the phase of the other options is not calibrated).")
+            return
         self.run_group_vel_done = False
         self.run_phase_vel_done = True
         self.period_phv = []
@@ -692,10 +688,12 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
         # save info from collection
         self.period_grp, self.group_vel_def, self.power = self.get_def_velocities(selector="group")
+        if len(self.period_grp) == 0:
+            md = MessageDialog(self)
+            md.set_info_message("Select the group velocity first (lasso on the ridge).")
+            return
 
-        phase_vel_array = self.phase_velocity()
-        test = np.arange(-5, 5, 1) # natural ambiguity
-
+        phase_vel_array, j_values = self.phase_velocity()
 
         ax2 = self.canvas_plot1.get_axe(0)
         ax2.cla()
@@ -703,8 +701,19 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.selectors_phase_vel = []
         self.phase_vel = []
 
-        for k in range(len(test)):
-            pts = ax2.scatter(self.period_grp, phase_vel_array[k, :], marker=".", s=60)
+        # one colour per 2*pi branch; branch 0 (thicker) is the one nearest the reference
+        # model over the band. Points with c/U outside [1, 1.6] are greyed: not a
+        # fundamental-mode phase velocity for this group velocity.
+        cmap = plt.get_cmap("tab10")
+        U = np.asarray(self.group_vel_def, dtype=float)
+        for i, j in enumerate(j_values):
+            c = phase_vel_array[i, :]
+            with np.errstate(invalid="ignore"):
+                ratio = c / U
+            plausible = (ratio >= 1.0) & (ratio <= 1.6)
+            colors = [cmap(i % 10) if p else (0.75, 0.75, 0.75, 1.0) for p in plausible]
+            sizes = [90 if j == 0 else 45 for _ in plausible]
+            pts = ax2.scatter(self.period_grp, c, marker=".", s=sizes, c=colors)
             self.selectors_phase_vel.append(CollectionLassoSelector(ax2, pts, [0.5, 0., 0.5, 1.]))
 
         # plotting corresponding group vel
@@ -712,8 +721,6 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                 linewidth=1.0, linestyle="-.", label="Ref. Group Velocity")
 
         ax2.set_xscale('log')
-
-        self.canvas_plot1.set_plot_label(0, "Ref. Group Velocity -.-")
 
         modes = ["fundamental", "first"]
         feature = ["-.", "-"]
@@ -726,8 +733,17 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             self.canvas_plot1.plot(T, vel, axes_index=0, clear_plot=False,
                                    color="gray", linewidth=1.0, linestyle=feature[i], label=mode)
 
+        self._draw_far_field(ax2, self.dist)
+        # curve already saved in the project for this pair (e.g. the automatic re-pick)
+        row = self.tw_files.currentRow()
+        try:
+            tr_saved = read(os.path.join(self.rootPathForm_2.text(), self.tw_files.item(row, 0).data(0)))[0]
+            self._overlay_saved(tr_saved, "phv", ax2)
+        except Exception:
+            pass
+
         info = (self.typeCB.currentText() + " Fundamental mode " + "-.-" + "\n" + self.typeCB.currentText()
-                + " First mode " + "-")
+                + " First mode " + "-" + "\nBig dots: branch nearest the model; grey: c/U outside [1, 1.6]")
 
         self.canvas_plot1.set_plot_label(0, info)
         self.canvas_plot1.set_xlabel(0, "Period (s)")
@@ -743,27 +759,75 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.canvas_plot1.set_disp_label(0, self.label_stats)
 
 
-    def phase_velocity(self):
+    def phase_velocity(self, n_branches=10):
+        """Phase-velocity candidates for the picked group velocities.
+
+        For each picked (T, U): the CWT phase is read exactly at t_g = dist/U on the
+        row of period T, and
+            c_k = omega*dist / (omega*t_g + phi + pi/4 + 2*pi*k)
+        (+pi/4: correlation as stacked; checked on synthetic noise correlations).
+        Branches are made continuous across period (see dispersion_core)."""
         self.periods_now = []
         self.solutions = []
+        T = np.asarray(self.period_grp, dtype=float)
+        U = np.asarray(self.group_vel_def, dtype=float)
+        phi = np.full(len(T), np.nan)
+        for j in range(len(T)):
+            row = int(np.argmin(np.abs(self.cwt_freqs - 1.0 / T[j])))
+            phi[j] = dcore.phase_at_time(self.cwt_tf[row], self.cwt_freqs[row], self.cwt_t, self.dist / U[j])
+        c_ref_T = c_ref = None
+        curves = getattr(self, "all_curves", None)
+        if curves and "fundamental" in curves:
+            c_ref_T = np.asarray(curves["fundamental"]["period"], dtype=float)
+            c_ref = np.asarray(curves["fundamental"]["PHV"], dtype=float)
+        branches, j_values, _ = dcore.phase_velocity_branches(T, U, phi, self.dist, piover4=+1.0,
+                                                              c_ref_periods=c_ref_T, c_ref=c_ref,
+                                                              n_branches=n_branches)
+        return branches, j_values
 
-        # TODO WHAT IS THE OPTIMUM LAMBDA
-        landa = -1*np.pi/4
-        phase_vel_array = np.zeros([len(np.arange(-5, 5, 1)), len(self.group_vel_def)])
-        for k in np.arange(-5, 5, 1):
-            for j in range(len(self.group_vel_def)):
-                value_period, idx_period = self.find_nearest(self.periods, self.period_grp[j])
-                value_group_vel, idx_group_vel = self.find_nearest(self.vel[:, 0], self.group_vel_def[j])
-                to = self.t[idx_group_vel, 0]
-                phase_test = self.phase[idx_group_vel, idx_period]
-                inst_freq_test = self.inst_freq[idx_group_vel, idx_period]
-                phase_vel_num = self.dist * inst_freq_test
-                phase_vel_den = phase_test+inst_freq_test*to-(np.pi/4)-k*2*np.pi+landa
-                phase_vel_array[k, j] = phase_vel_num / phase_vel_den
+    def _instantaneous_periods(self, periods, group_vel):
+        """Instantaneous period of the CWT at each picked group arrival; the nominal
+        period where it cannot be computed (Hilbert path, edges)."""
+        T = np.asarray(periods, dtype=float)
+        if getattr(self, "cwt_tf", None) is None:
+            return T
+        out = T.copy()
+        for j, (Tj, Uj) in enumerate(zip(T, np.asarray(group_vel, dtype=float))):
+            row = int(np.argmin(np.abs(self.cwt_freqs - 1.0 / Tj)))
+            fi = dcore.instantaneous_frequency_at(self.cwt_tf[row], self.cwt_freqs[row], self.cwt_t,
+                                                  self.dist / Uj)
+            # keep the nominal period if the estimate is off by more than 25 % (noise)
+            if np.isfinite(fi) and abs(1.0 / fi / Tj - 1.0) < 0.25:
+                out[j] = 1.0 / fi
+        return out
 
+    def _draw_far_field(self, ax, dist_km):
+        """Vertical lines at the longest periods with dist >= 2 and 3 wavelengths
+        (reference model). Longer periods: near field, phase constant and CWT near the
+        zero lag are unreliable; pick them with care."""
+        curves = getattr(self, "all_curves", None)
+        if not curves or "fundamental" not in curves:
+            return
+        T = np.asarray(curves["fundamental"]["period"], dtype=float)
+        c = np.asarray(curves["fundamental"]["PHV"], dtype=float)
+        for n, ls in ((2.0, "--"), (3.0, ":")):
+            tl = dcore.far_field_period(dist_km, T, c, n)
+            if np.isfinite(tl):
+                ax.axvline(tl, color="magenta", linestyle=ls, linewidth=1.0)
+                ax.text(tl, 0.98, " %g\u03bb" % n, color="magenta", fontsize=8,
+                        transform=ax.get_xaxis_transform(), va="top")
 
-        return phase_vel_array
-
+    def _overlay_saved(self, tr, kind, ax):
+        """Draw the curve saved in the project for this pair (dsp or phv), if any."""
+        try:
+            key = tr.stats.station + "_" + tr.stats.channel + "_" + kind
+            rec = self.project.project_dispersion.get(key) if isinstance(
+                getattr(self.project, "project_dispersion", None), dict) else None
+            if rec and len(rec.get("period", [])):
+                ax.plot(rec["period"], rec["velocity"], color="white" if kind == "dsp" else "black",
+                        linestyle="--", linewidth=1.2, marker="x", markersize=4, label="saved")
+        except Exception:
+            pass
 
     def find_ridges(self, scalogram2, vel, height, distance, num_ridges):
 

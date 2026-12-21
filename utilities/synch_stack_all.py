@@ -7,7 +7,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 import numpy as np
 from obspy.io.sac import SACTrace
-from stackmaster.core import stack
+from robust_stack import stack   # replaces stackmaster.core.stack (robust + linear only)
 import glob
 from matplotlib import font_manager as fm
 
@@ -24,6 +24,7 @@ class SynchEnergy():
         self.plots = plots
         self.model = None
         self.black_list = ["UP26", "UP19", "OBS19", "OBS17"]
+        # Warning OBS12 it is not possible synchronization
 
     def _convert_date_to_julday(self, date):
         # example: '2022-08-11T00:00:00'
@@ -132,7 +133,7 @@ class SynchEnergy():
         return model
 
 
-    def run_all_synch(self, stack_type="linear", filter = False, plot=False, save=False):
+    def run_all_synch(self, stack_type="linear", filter = False, plot=False, save=False, format="H5"):
 
         daily_files_list = self.list_dir(self.input_path)
         daily_files_list.sort()
@@ -143,13 +144,19 @@ class SynchEnergy():
                 sta1 = filename[0].split(".")[1]
                 sta2 = filename[1].split(".")[0]
                 print(sta1, sta2)
+                if len(st["stream"]) == 0:
+                    # e.g. pairs whose windows were all dropped by fix_daily_order.py
+                    print(f"Skipping {file}: no windows left")
+                    continue
                 model = self.get_polynom(sta1, sta2)
-                self._create_matrix(st, model, filter=filter, plot=plot, save=save, stack_type=stack_type)
+                self._create_matrix(st, model, filter=filter, plot=plot, save=save, stack_type=stack_type,
+                                    format=format)
             except Exception as e:
                 print(f"Error processing file {file}: {e}")
 
 
-    def _create_matrix(self, st, model, trim=False, filter=False, plot=False, save=False, stack_type="robust"):
+    def _create_matrix(self, st, model, trim=False, filter=False, plot=False, save=False, stack_type="robust",
+                       format="H5"):
 
         starttime = st["stream"][0].stats.starttime
         endtime = st["stream"][0].stats.endtime
@@ -175,7 +182,7 @@ class SynchEnergy():
             #     shift = model(date)
             shift = model(date)
 
-            shift_int = int(shift * d_rate)
+            shift_int = round(shift * d_rate)
             st["stream"][i].data = np.roll(st["stream"][i].data, shift_int)
 
         if filter:
@@ -216,7 +223,7 @@ class SynchEnergy():
         if save:
             tr1 = st["stream"][0]
             tr1.data = matrix_stack
-            self.mapping(tr1, output_path=self.output_path, format="H5")
+            self.mapping(tr1, output_path=self.output_path, format=format)
             #self.mapping(tr1, output_path=self.output_path, format="sac")
 
 
@@ -224,14 +231,14 @@ class SynchEnergy():
         plt.rcParams['figure.constrained_layout.use'] = True
         fs = d_rate
 
-        t = st["stream"][0].times()
         station = st["stream"][0].stats.station
         channel = st["stream"][0].stats.channel
         name = station+"_"+channel
 
-        t_shift = np.roll(t, int(len(t)/2))
-        t = t - t_shift
-        times = np.arange(np.min(t), np.max(t), 1/fs)
+        # lag axis: crossstack.py puts zero lag at sample npts//2 + 1 (odd length 2N-1)
+        npts = len(matrix_stack)
+        times = (np.arange(npts) - (npts // 2 + 1)) / fs
+        t = times
 
         extent = np.min(t), np.max(t), np.min(st["dates"]), np.max(st["dates"]),
         fig, (ax0, ax1) = plt.subplots(2, 1, figsize=(10, 8), gridspec_kw={'height_ratios': [2, 1]})
@@ -241,7 +248,8 @@ class SynchEnergy():
 
         ax0.plot(times, matrix_stack, color="green", linewidth=0.75, alpha=0.75, label="SYNCH")
         ax0.set_xlim([np.min(t), np.max(t)])
-        c = ax1.imshow(matrix, cmap=plt.cm.seismic, interpolation='gaussian', extent=extent, vmin=-1, vmax=1)
+        c = ax1.imshow(matrix, cmap=plt.cm.seismic, interpolation='gaussian', extent=extent, vmin=-1, vmax=1,
+                       origin="lower", aspect="auto")   # row 0 = earliest date at the bottom
         ax0.legend()
 
         # Adding custom text at the top-left of the first subplot
@@ -278,6 +286,7 @@ class SynchEnergy():
 
         file_name = os.path.join(self.plots, name)+".pdf"
         plt.savefig(file_name, dpi=250)
+        plt.close(fig)   # otherwise every pair's figure stays in memory
 
         # plt.show()
 
@@ -341,11 +350,11 @@ class SynchEnergy():
 if __name__ == "__main__":
     # best test using robust
     #root_path = "/Volumes/LaCie/UPFLOW_5HZ/matrix_z_upflow/stack_daily"
-    root_path = "/Volumes/LaCie/UPFLOW_NEW_MATRIX/upflow_vertical/test/data"
-    path_to_polynom = "/Volumes/LaCie/UPFLOW_NEW_MATRIX/poly"
-    plots = "/Volumes/LaCie/UPFLOW_NEW_MATRIX/upflow_vertical/test/plots"
-    outputs = "/Volumes/LaCie/UPFLOW_NEW_MATRIX/upflow_vertical/test/output"
-    skew_path = "/Volumes/LaCie/UPFLOW_5HZ/poly/skews.txt"
+    root_path = "/Volumes/LaCie/UPFLOW_synch/stack_daily_horizontal_new"
+    path_to_polynom = "/Volumes/LaCie/UPFLOW_synch/poly"
+    plots = "/Volumes/LaCie/UPFLOW_synch/synch_TT_RR/H5/plots"
+    outputs = "/Volumes/LaCie/UPFLOW_synch/synch_TT_RR/SAC"
+    skew_path = "/Volumes/LaCie/UPFLOW_synch/skews.txt"
 
     stack_type = "robust"
     pe = SynchEnergy(root_path, path_to_polynom, output_path=outputs, skew_path=skew_path, plots=plots)
@@ -353,4 +362,4 @@ if __name__ == "__main__":
     #"cluster", "tfpws","tfpws-dost"
     #pe.create_matrix(filter=False, correct=True, plot=True, save=True,
     #                 trim=False, stack_type="robust", f1=0.033, f2=0.333, format="H5")
-    pe.run_all_synch(stack_type=stack_type, filter=True, plot=True, save=False)
+    pe.run_all_synch(stack_type=stack_type, filter=False, plot=False, save=True, format="sac")

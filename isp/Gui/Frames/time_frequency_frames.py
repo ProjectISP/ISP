@@ -464,7 +464,7 @@ class TimeFrequencyFrame(BaseFrame, UiTimeFrequencyFrame):
             f_min = self.freq_min_cwtDB.value()
             f_max = self.freq_max_cwtDB.value()
             wmin = self.wminSB.value()
-            wmax = self.wminSB.value()
+            wmax = self.wmaxSB.value()
             #tt = int( self.wavelet_lenghtDB.value()*fs)
             npts = len(tr.data)
             t = np.linspace(0, tr.stats.delta * npts, npts)
@@ -516,8 +516,11 @@ class TimeFrequencyFrame(BaseFrame, UiTimeFrequencyFrame):
 
             k = wmin / (2 * np.pi * freq)
             # delay = int(fs*np.mean(k))
-            c_f = wmin / 2 * math.pi
-            f = np.linspace(f_min, f_max, scalogram2.shape[0])
+            # cone of influence of the Morlet: e-folding time sqrt(2)*s, s = n_cycles/(2*pi*f)
+            # (was wmin/2*pi, i.e. wmin*pi/2, on a linear frequency axis that did not match
+            # the logarithmic one of the scalogram)
+            c_f = wmin / (2 * math.pi)
+            f = freq
             pred = (math.sqrt(2) * c_f / f) - (math.sqrt(2) * c_f / f_max)
 
             pred_comp = t[len(t)-1]-pred
@@ -646,7 +649,7 @@ class TimeFrequencyFrame(BaseFrame, UiTimeFrequencyFrame):
             if f_max < 1:
                 f_max = 1
             wmin = self.wminSB.value()
-            wmax = self.wminSB.value()
+            wmax = self.wmaxSB.value()
             npts = len(tr.data)
             t = np.linspace(0, tr.stats.delta * npts, npts)
             cw = ConvolveWaveletScipy(tr)

@@ -70,6 +70,10 @@ class ConvolveWaveletBase:
         self._m = int(kwargs.get("m", 30))
         self._use_rfft = kwargs.get("use_rfft", False)
         self._decimate = kwargs.get("decimate", False)
+        # fraction of the trace tapered at each end before the CWT (obspy cosine taper).
+        # Use 0 for one-sided (folded) correlations: there the start of the trace is
+        # the zero lag, and a taper there distorts early arrivals (short paths).
+        self._taper = float(kwargs.get("taper", 0.05))
         if self.stats:
             self._validate_kwargs()
             # print(self.stats)
@@ -217,7 +221,8 @@ class ConvolveWaveletBase:
         if self._decimate:
             tr = self.decimate_data(tr)
         tr.detrend(type='demean')
-        tr.taper(max_percentage=0.05)
+        if self._taper > 0:
+            tr.taper(max_percentage=self._taper)
         self._npts = tr.stats.npts
         self._sample_rate = tr.stats.sampling_rate
         return tr.data
@@ -273,6 +278,8 @@ class ConvolveWaveletBase:
 
     def __setup_wavelet(self, start_time: UTCDateTime, end_time: UTCDateTime, **kwargs):
         setup_wavelets_stream = kwargs.get("setup_wavelets_stream", False)
+        if "taper" in kwargs:
+            self._taper = float(kwargs["taper"])
         if setup_wavelets_stream:
             self._data = self.__get_data_in_time_stream(start_time, end_time)
 
@@ -316,8 +323,10 @@ class ConvolveWaveletBase:
         derivate_freq = np.fft.ifft(2*np.pi*1j*freq*np.fft.fft(self._tf, axis=1))
         #inst_freq = (np.diff(self._tf, axis=1))/(self._tf[:,1:])
         inst_freq =  derivate_freq / (2*np.pi*1j*(self._tf))
+        # fftfreq(d=1/fs) is in Hz, so this is already the instantaneous frequency in Hz.
+        # (It used to be multiplied by fs*pi/2.)
         inst_freq = np.abs(inst_freq)
-        ins_freq_hz = (inst_freq*self._sample_rate)/2*np.pi
+        ins_freq_hz = inst_freq
         return phase, inst_freq, ins_freq_hz
 
     def get_data_window(self):
@@ -671,10 +680,10 @@ class ConvolveWavelet(ConvolveWaveletBase):
             # tf = np.array([p.get() for p in results], copy=False, dtype=np.float32)
             # pool.close()
             with ThreadPool(n_proc) as pool:
-                tf = np.array(pool.map(self.__compute_cwt, self.__conv), copy=False, dtype=np.float32)
+                tf = np.asarray(pool.map(self.__compute_cwt, self.__conv), dtype=np.float32)
 
         else:
-            tf = np.array([self.__compute_cwt(row) for row in self.__conv], copy=False, dtype=np.float32)
+            tf = np.asarray([self.__compute_cwt(row) for row in self.__conv], dtype=np.float32)
 
         # release conv from memory.
         self.__conv = None
@@ -751,10 +760,10 @@ class ConvolveWaveletScipy(ConvolveWaveletBase):
         n_proc = self.get_nproc()
         if parallel and n_proc > 1:
             with ThreadPool(n_proc) as pool:
-                tf = np.array(pool.map(self.__convolve, [(fi, i) for i, fi in enumerate(self._frex)]),
-                              copy=False, dtype=d_type)
+                tf = np.asarray(pool.map(self.__convolve, [(fi, i) for i, fi in enumerate(self._frex)]),
+                                dtype=d_type)
         else:
-            tf = np.array([self.__convolve((fi, i)) for i, fi in enumerate(self._frex)], copy=False, dtype=d_type)
+            tf = np.asarray([self.__convolve((fi, i)) for i, fi in enumerate(self._frex)], dtype=d_type)
 
         return tf
 
@@ -765,7 +774,7 @@ class ConvolveWaveletScipy(ConvolveWaveletBase):
             tf = []
             for i, fi in enumerate(self._frex):
                 tf.append(self.__convolve_stream((fi, i), trace_index))
-            tf = np.array(tf, copy=False, dtype=d_type)
+            tf = np.asarray(tf, dtype=d_type)
             tfs.append([tf, trace_index.stats])
         return tfs
 
