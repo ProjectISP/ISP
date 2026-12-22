@@ -91,6 +91,10 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.show_vel_ridges = False
         self.shortcut_vel_ridges = pw.QShortcut(pqg.QKeySequence('Ctrl+R'), self)
         self.shortcut_vel_ridges.activated.connect(self.toggle_vel_ridges)
+        self.pm_on = False               # Ctrl+F: phase-matched filter from the group pick
+        self.pm_T = self.pm_U = None
+        self.shortcut_phase_match = pw.QShortcut(pqg.QKeySequence('Ctrl+F'), self)
+        self.shortcut_phase_match.activated.connect(self.toggle_phase_match)
         if hasattr(self, "ridgesAlongPeriodCB"):
             self.ridgesAlongPeriodCB.stateChanged.connect(self._ridge_mode_changed)
 
@@ -104,6 +108,36 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         print("Ridges:", "along period (pink)" if self._ridges_along_period() else "along velocity (dots)")
         if self.tw_files.currentRow() >= 0:
             self.plot_seismogram()
+
+    def toggle_phase_match(self):
+        """Ctrl+F: phase-matched filter from the current group-velocity pick (as CPS
+        do_mft "Match"). With picks selected: (re)build the filter from them and redraw
+        the cleaned trace (picks made on it refine the filter at the next Ctrl+F; the
+        filter is always applied to the original trace). Without picks: back to the
+        original trace."""
+        T, U, _ = self.get_def_velocities(selector="group")
+        if len(T) >= 3:
+            self.pm_T = np.asarray(T, dtype=float)
+            self.pm_U = np.asarray(U, dtype=float)
+            self.pm_on = True
+            self.pm_file = self._current_file()
+            print("Phase match ON, built from", len(T), "group picks")
+        elif getattr(self, "pm_on", False):
+            self.pm_on = False
+            print("Phase match OFF")
+        else:
+            md = MessageDialog(self)
+            md.set_info_message("Phase match: select the group velocity first (lasso on the ridge), "
+                                "then press Ctrl+F.")
+            return
+        if self.tw_files.currentRow() >= 0:
+            self.plot_seismogram()
+
+    def _current_file(self):
+        try:
+            return self.tw_files.item(self.tw_files.currentRow(), 0).data(0)
+        except Exception:
+            return None
 
     def toggle_vel_ridges(self):
         """Ctrl+R: dots (along velocity) <-> pink triangles (along period)."""
@@ -190,7 +224,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              # taper, sub-sample ridge): never re-correct
                                                              'group_vel_corrected': {'native': True,
                                                                                      'method': 'cwt_ridge_instantaneous_period',
-                                                                                     'whitened': bool(getattr(self, "whiten_egf", False))}}
+                                                                                     'whitened': bool(getattr(self, "whiten_egf", False)),
+                                                                                     'phase_matched': bool(getattr(self, "pm_on", False))}}
                 if coords is not None:
                     self.project.project_dispersion[id_group]['coords'] = coords
                 print("Saved Group Velocity: ", id_group)
@@ -203,7 +238,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              'phase_vel_corrected': {'native': True,
                                                                                      'piover4': +1,
                                                                                      'method': 'cwt_exact_ridge_phase',
-                                                                                     'whitened': bool(getattr(self, "whiten_egf", False))}}
+                                                                                     'whitened': bool(getattr(self, "whiten_egf", False)),
+                                                                                     'phase_matched': bool(getattr(self, "pm_on", False))}}
                 if coords is not None:
                     self.project.project_dispersion[id_phase]['coords'] = coords
                 rng = getattr(self, "ph_picked_range", None)
@@ -509,6 +545,17 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                   self.phaseMacthmodelCB.currentText(), distance, filter_parameter=self.phaseMatchCB.value())
             tr.data = tr_filtered.data
 
+        if getattr(self, "pm_on", False) and self._current_file() != getattr(self, "pm_file", None):
+            self.pm_on = False           # the filter belongs to another pair
+            print("Phase match OFF (new pair)")
+        if getattr(self, "pm_on", False) and getattr(self, "pm_T", None) is not None:
+            # phase-matched filter from the user's own group pick (Ctrl+F, CPS "Match")
+            try:
+                tr.data, _, _ = dcore.phase_match_clean(tr.data, fs, tr.stats.mseed['geodetic'][0] / 1000.,
+                                                        self.pm_T, self.pm_U)
+            except Exception as e:
+                print("Phase match not applied:", e)
+
         if selection == "Continuous Wavelet Transform":
 
             nf = self.atomsSB.value()
@@ -649,6 +696,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             self.label_stats = tr.stats.station + "_" + tr.stats.channel +" Dist "+ str(dist) + " Azim "+str(azim)
             if getattr(self, "whiten_egf", False):
                 self.label_stats += "  [whitened]"
+            if getattr(self, "pm_on", False):
+                self.label_stats += "  [phase-matched]"
             self.canvas_plot1.set_disp_label(0, self.label_stats)
 
             # Plot ridges and create lasso selectors

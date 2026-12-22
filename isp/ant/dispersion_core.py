@@ -363,3 +363,66 @@ def track_ridge_time(tf: np.ndarray, freqs: np.ndarray, t_arr: np.ndarray, k0: i
         f_prev = f_r
         k += direction
     return out
+
+
+def phase_match_clean(data: np.ndarray, fs: float, dist_km: float, periods, group_vel,
+                      half_width: float | None = None, nbins: int = 40):
+    """CPS-style phase-matched filter built from a group-velocity pick.
+
+    1. Group delay t_g(f) = dist/U from the picks (median in log-frequency bins, held
+       constant outside the picked band); filter phase Psi(f) = 2*pi*int_0^f t_g df.
+    2. Compress: X * exp(i*(Psi - 2*pi*f*t_ref)) moves the fundamental mode into a short
+       pulse at t_ref (middle of the picked arrivals).
+    3. Keep +-half_width seconds around t_ref (cosine edges, default: the longest picked
+       period), which removes overtones, other arrivals and noise.
+    4. Undo the compression: the fundamental mode comes back with its own phase, so group
+       and phase velocities can be measured again on the cleaned trace.
+    Returns (cleaned, compressed, t_ref).
+    """
+    x = np.asarray(data, dtype=float)
+    n = len(x)
+    T = np.asarray(periods, dtype=float)
+    U = np.asarray(group_vel, dtype=float)
+    ok = np.isfinite(T) & np.isfinite(U) & (T > 0) & (U > 0)
+    T, U = T[ok], U[ok]
+    if len(T) < 3:
+        raise ValueError("phase match needs at least 3 group-velocity picks")
+    lf = np.log(1.0 / T)
+    edges = np.linspace(lf.min(), lf.max() + 1e-9, nbins + 1)
+    fb, tb = [], []
+    for a, b in zip(edges[:-1], edges[1:]):
+        m = (lf >= a) & (lf < b)
+        if m.any():
+            fb.append(np.exp(np.median(lf[m])))
+            tb.append(np.median(dist_km / U[m]))
+    fb, tb = np.array(fb), np.array(tb)
+    nfft = 1 << int(np.ceil(np.log2(2 * n)))
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    tg = np.interp(f, fb, tb)                       # constant beyond the picked band
+    psi = 2.0 * np.pi * np.concatenate([[0.0], np.cumsum(0.5 * (tg[1:] + tg[:-1]) * np.diff(f))])
+    t_ref = float(np.median(tb))
+    rot = np.exp(1j * (psi - 2.0 * np.pi * f * t_ref))
+    X = np.fft.rfft(x, nfft)
+    comp = np.fft.irfft(X * rot, nfft)
+    hw = float(half_width) if half_width else float(T.max())
+    t = np.arange(nfft) / fs
+    w = np.zeros(nfft)
+    edge = 0.5 * hw
+    core = np.abs(t - t_ref) <= hw
+    w[core] = 1.0
+    ramp = (np.abs(t - t_ref) > hw) & (np.abs(t - t_ref) <= hw + edge)
+    w[ramp] = 0.5 * (1 + np.cos(np.pi * (np.abs(t[ramp] - t_ref) - hw) / edge))
+    Xc = np.fft.rfft(comp * w) * np.conj(rot)
+    # Only the picked band is replaced by the cleaned signal; outside it the filter has
+    # no information (constant delay) and would force the edge velocity onto the ridge,
+    # so the original spectrum is kept there (cosine blend over a factor `blend`).
+    blend = 1.15
+    f_lo, f_hi = fb.min(), fb.max()
+    W = np.zeros_like(f)
+    W[(f >= f_lo) & (f <= f_hi)] = 1.0
+    lo = (f >= f_lo / blend) & (f < f_lo)
+    W[lo] = np.sin(0.5 * np.pi * (f[lo] - f_lo / blend) / (f_lo - f_lo / blend)) ** 2
+    hi = (f > f_hi) & (f <= f_hi * blend)
+    W[hi] = np.cos(0.5 * np.pi * (f[hi] - f_hi) / (f_hi * blend - f_hi)) ** 2
+    clean = np.fft.irfft(W * Xc + (1.0 - W) * X, nfft)[:n]
+    return clean, comp[:n], t_ref
