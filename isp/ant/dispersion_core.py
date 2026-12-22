@@ -279,3 +279,87 @@ def whiten(data: np.ndarray, fs: float, fmin: float, fmax: float,
     with np.errstate(invalid="ignore", divide="ignore"):
         Xw = np.where(weight > 0, X * weight / np.maximum(amp, 1e-30 * amp.max()), 0.0)
     return np.fft.irfft(Xw, nfft)[:n]
+
+
+def track_ridge(tf: np.ndarray, freqs: np.ndarray, t_arr: np.ndarray, row0: int, t0: float,
+                f_stop: float, slope: float = 0.0, vel_tol: float = 0.08, min_db: float = -30.0):
+    """Follow a CWT ridge row by row from (row0, t0) towards f_stop.
+
+    The arrival on the next row is predicted from the local slope d ln t / d ln f
+    (start value `slope`, from the user's picks next to the edge; then updated from the
+    last tracked rows, so steep branches, where t changes 10-20 % per row, are followed).
+    It is the strongest local maximum of |CWT|^2 in time within +-vel_tol of the
+    prediction (sub-sample, parabolic) and no more than -min_db below the strongest
+    tracked maximum; tracking stops at the first row without one. freqs ascending.
+    Returns [(row, t_peak), ...] without the starting row.
+    """
+    step = 1 if f_stop > freqs[row0] else -1
+    dt = t_arr[1] - t_arr[0]
+    out, pmax = [], None
+    hist = [(np.log(freqs[row0]), np.log(t0))]
+    r = row0 + step
+    while 0 <= r < len(freqs) and (freqs[r] <= f_stop if step > 0 else freqs[r] >= f_stop):
+        if len(hist) >= 3:                       # local slope from the last tracked rows
+            lf, lt = np.array(hist[-4:]).T
+            if np.ptp(lf) > 0:
+                slope = float(np.polyfit(lf, lt, 1)[0])
+        lf0, lt0 = hist[-1]
+        t_pred = float(np.exp(lt0 + slope * (np.log(freqs[r]) - lf0)))
+        lo = max(1, int(np.floor((t_pred * (1 - vel_tol) - t_arr[0]) / dt)))
+        hi = min(len(t_arr) - 2, int(np.ceil((t_pred * (1 + vel_tol) - t_arr[0]) / dt)))
+        if hi <= lo:
+            break
+        p = np.abs(tf[r]) ** 2
+        seg = np.arange(lo, hi + 1)
+        peaks = seg[(p[seg] > p[seg - 1]) & (p[seg] >= p[seg + 1])]
+        if len(peaks) == 0:
+            break
+        k = int(peaks[np.argmax(p[peaks])])
+        pmax = p[k] if pmax is None else max(pmax, p[k])
+        if 10 * np.log10(p[k] / pmax) < min_db:
+            break
+        t_pk = t_arr[0] + parabolic_offset(p, k) * dt
+        out.append((r, t_pk))
+        hist.append((np.log(freqs[r]), np.log(t_pk)))
+        r += step
+    return out
+
+
+def track_ridge_time(tf: np.ndarray, freqs: np.ndarray, t_arr: np.ndarray, k0: int, f0: float,
+                     f_stop: float, direction: int, per_tol: float = 0.08, min_db: float = -30.0,
+                     row_ref=None):
+    """Follow a ridge sample by sample in TIME (for steep branches), from (k0, f0).
+
+    At each next time sample the ridge is the strongest local maximum of |CWT|^2 along
+    frequency within +-per_tol of the previous frequency (sub-atom, parabolic in log f);
+    stops when the frequency passes f_stop, when there is no maximum, or when it is more
+    than -min_db below the strongest tracked one. row_ref: per-row normalisation of the
+    displayed map (per-period dB), so the maxima are those the user sees.
+    Returns [(f_ridge, t), ...].
+    """
+    lf = np.log(freqs)
+    out, f_prev, pmax = [], float(f0), None
+    k = k0 + direction
+    while 1 <= k < len(t_arr) - 1:
+        col = np.abs(tf[:, k]) ** 2
+        if row_ref is not None:
+            col = col / np.maximum(row_ref, 1e-30)
+        sel = np.where((freqs >= f_prev * (1 - per_tol)) & (freqs <= f_prev * (1 + per_tol)))[0]
+        sel = sel[(sel > 0) & (sel < len(freqs) - 1)]
+        if len(sel) == 0:
+            break
+        pk = sel[(col[sel] > col[sel - 1]) & (col[sel] >= col[sel + 1])]
+        if len(pk) == 0:
+            break
+        i = int(pk[np.argmax(col[pk])])
+        pmax = col[i] if pmax is None else max(pmax, col[i])
+        if 10 * np.log10(col[i] / pmax) < min_db:
+            break
+        x = parabolic_offset(col, i)
+        f_r = float(np.exp(np.interp(x, np.arange(len(freqs)), lf)))
+        if (f_stop > f0 and f_r > f_stop) or (f_stop < f0 and f_r < f_stop):
+            break
+        out.append((f_r, float(t_arr[k])))
+        f_prev = f_r
+        k += direction
+    return out

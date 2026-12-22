@@ -206,6 +206,13 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                                                      'whitened': bool(getattr(self, "whiten_egf", False))}}
                 if coords is not None:
                     self.project.project_dispersion[id_phase]['coords'] = coords
+                rng = getattr(self, "ph_picked_range", None)
+                if rng is not None:
+                    # phase points outside the picked group range rest on the automatic
+                    # group pick of the extension (shaded in the plot)
+                    self.project.project_dispersion[id_phase]['extended'] = [
+                        bool(p < rng[0] or p > rng[1]) for p in self.period_phv]
+                    self.project.project_dispersion[id_phase]['picked_period_range'] = list(rng)
                 print("Saved Phase Velocity: ", id_phase)
 
             # saving stage
@@ -567,6 +574,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             else:
                 scalogram2 = global_db.copy()  # global maximum instead of per period
 
+            # per-row reference of the displayed map (whatever normalisation is chosen
+            # above: per period or global), so automatic tracking sees the same maxima
+            kmax = np.argmax(np.where(in_win[None, :], power, -np.inf), axis=1)
+            rr = np.arange(power.shape[0])
+            self.cwt_row_ref = power[rr, kmax] / 10.0 ** (scalogram2[rr, kmax] / 10.0)
             global_db = np.clip(global_db, a_min=self.minlevelCB.value(), a_max=0)
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
             min_cwt = self.minlevelCB.value()
@@ -804,6 +816,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             md.set_info_message("Select the group velocity first (lasso on the ridge).")
             return
 
+        # group picks + automatic extension (15 % in period on both sides) for the phase
+        self._build_phase_input()
         phase_vel_array, j_values = self.phase_velocity()
 
         ax2 = self.canvas_plot1.get_axe(0)
@@ -814,13 +828,13 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
         model_view = getattr(self, "phase_view_model", False)
         cmap = plt.get_cmap("tab10")
-        U = np.asarray(self.group_vel_def, dtype=float)
+        U = np.asarray(self.ph_U, dtype=float)
         dense = len(j_values) > 12           # many branches (large c/U): smaller dots
         s_small, s_big = (12, 40) if dense else (45, 90)
         # ALL branches go into ONE scatter with ONE lasso: a LassoSelector per branch
         # (tens of them over water layers) made the lasso crawl, since every selector
         # redraws on each mouse move.
-        Tg = np.asarray(self.period_grp, dtype=float)
+        Tg = np.asarray(self.ph_T, dtype=float)
         xs, ys, cols, sizes = [], [], [], []
         for i, j in enumerate(j_values):
             c = phase_vel_array[i, :]
@@ -844,9 +858,16 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             pts = ax2.scatter(xs, ys, marker=".", s=sizes, c=cols)
             self.selectors_phase_vel.append(CollectionLassoSelector(ax2, pts, [0.5, 0., 0.5, 1.]))
 
-        # plotting corresponding group vel
+        # plotting corresponding group vel (picked) and the automatic extension (dotted)
         self.canvas_plot1.plot(self.period_grp,  self.group_vel_def, axes_index=0, clear_plot=False,
                                 linewidth=1.0, linestyle="-.", label="Ref. Group Velocity")
+        ext = np.asarray(self.ph_ext, dtype=bool)
+        if ext.any():
+            ax2.plot(np.asarray(self.ph_T)[ext], np.asarray(self.ph_U)[ext], ".", color="k", ms=3,
+                     label="auto group pick (extension)")
+            # shade the extension: phase there rests on an automatic group pick
+            for lo, hi in self.ph_ext_ranges:
+                ax2.axvspan(lo, hi, color="0.5", alpha=0.15, lw=0, zorder=0)
 
         ax2.set_xscale('log')
 
@@ -903,10 +924,15 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         Branches are made continuous across period (see dispersion_core)."""
         self.periods_now = []
         self.solutions = []
-        T = np.asarray(self.period_grp, dtype=float)          # instantaneous period
-        U = np.asarray(self.group_vel_def, dtype=float)
-        Tn = getattr(self, "period_grp_nominal", None)
-        Tn = np.asarray(Tn, dtype=float) if Tn is not None and len(Tn) == len(T) else T
+        if getattr(self, "ph_T", None) is not None:
+            T = np.asarray(self.ph_T, dtype=float)             # instantaneous period
+            U = np.asarray(self.ph_U, dtype=float)
+            Tn = np.asarray(self.ph_Tn, dtype=float)
+        else:
+            T = np.asarray(self.period_grp, dtype=float)
+            U = np.asarray(self.group_vel_def, dtype=float)
+            Tn = getattr(self, "period_grp_nominal", None)
+            Tn = np.asarray(Tn, dtype=float) if Tn is not None and len(Tn) == len(T) else T
         phi = np.full(len(T), np.nan)
         for j in range(len(T)):
             row = int(np.argmin(np.abs(self.cwt_freqs - 1.0 / Tn[j])))
@@ -922,6 +948,101 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                               continuous=getattr(self, "phase_view_model", False),
                                                               c_window=self._phase_window())
         return branches, j_values
+
+    # fraction of the picked period range added on each side for the phase velocity
+    phase_extension = 0.15
+
+    def _build_phase_input(self):
+        """Group picks + automatic extension used for the phase velocity.
+
+        Beyond the picked period range, by `phase_extension` (15 %) on each side, the
+        group arrival is tracked automatically along the CWT ridge, starting from the
+        shortest / longest pick (strongest maximum within +-8 % in time of the previous
+        row, stop where it vanishes). The phase velocity hardly depends on the exact
+        arrival (the phase is stationary along the ridge), so it stays usable where the
+        group velocity is not. The picked group velocity itself is not changed or saved
+        with these points; they are flagged and shaded in the phase plot.
+        """
+        T = np.asarray(self.period_grp, dtype=float)
+        U = np.asarray(self.group_vel_def, dtype=float)
+        Tn = getattr(self, "period_grp_nominal", None)
+        Tn = np.asarray(Tn, dtype=float) if Tn is not None and len(Tn) == len(T) else T.copy()
+        ext_T, ext_U, ext_Tn, ranges = [], [], [], []
+        frac = float(getattr(self, "phase_extension", 0.15))
+        if frac > 0 and len(T) and getattr(self, "cwt_tf", None) is not None:
+            for side in ("short", "long"):
+                # edge pick (instantaneous period) and local slope d ln U / d ln T there
+                order = np.argsort(T)
+                near = order[:10] if side == "short" else order[-10:]
+                j = int(near[0]) if side == "short" else int(near[-1])
+                slope_UT = 0.0
+                if np.ptp(np.log(T[near])) > 0:
+                    slope_UT = float(np.polyfit(np.log(T[near]), np.log(U[near]), 1)[0])
+                f0 = 1.0 / Tn[j]
+                f_stop = (1.0 + frac) * f0 if side == "short" else f0 / (1.0 + frac)
+                tn, u = self._track_extension(side, f0, self.dist / U[j], f_stop, slope_UT)
+                if len(tn) == 0:
+                    continue
+                ok = (u >= self.min_vel) & (u <= self.max_vel) if hasattr(self, "min_vel") else np.ones(len(u), bool)
+                tn, u = tn[ok], u[ok]
+                if len(tn) == 0:
+                    continue
+                ti = self._instantaneous_periods(tn, u)
+                keep = ((ti < T.min()) & (ti >= T.min() / (1.0 + frac)) if side == "short"
+                        else (ti > T.max()) & (ti <= T.max() * (1.0 + frac)))
+                ti, u, tn = ti[keep], u[keep], tn[keep]
+                if len(ti) == 0:
+                    continue
+                ext_T.extend(ti); ext_U.extend(u); ext_Tn.extend(tn)
+                ranges.append((ti.min(), T.min()) if side == "short" else (T.max(), ti.max()))
+        self.ph_T = np.concatenate([T, ext_T])
+        self.ph_U = np.concatenate([U, ext_U])
+        self.ph_Tn = np.concatenate([Tn, ext_Tn])
+        self.ph_ext = np.concatenate([np.zeros(len(T), bool), np.ones(len(ext_T), bool)])
+        self.ph_ext_ranges = ranges
+        self.ph_picked_range = (float(T.min()), float(T.max())) if len(T) else None
+
+    def _track_extension(self, side, f0, t0, f_stop, slope_UT):
+        """Automatic group pick beyond one edge of the picks: the ridge is followed along
+        time (maximum along period, steep branches) or row by row (maximum along time,
+        gentle branches); the one that reaches further is kept and, if it stops short of
+        f_stop, continued from its last point with the other. Returns nominal periods and
+        group velocities."""
+        row_ref = getattr(self, "cwt_row_ref", None)
+
+        def by_time(f_a, t_a, slope):
+            k0 = int(np.argmin(np.abs(self.cwt_t - t_a)))
+            direction = (1 if side == "short" else -1) * (1 if slope >= 0 else -1)
+            trk = dcore.track_ridge_time(self.cwt_tf, self.cwt_freqs, self.cwt_t, k0, f_a,
+                                         f_stop, direction, row_ref=row_ref)
+            return [(1.0 / fr, tp) for fr, tp in trk]
+
+        def by_row(f_a, t_a, slope):
+            row0 = int(np.argmin(np.abs(self.cwt_freqs - f_a)))
+            trk = dcore.track_ridge(self.cwt_tf, self.cwt_freqs, self.cwt_t, row0, t_a,
+                                    f_stop, slope=-slope)
+            return [(1.0 / self.cwt_freqs[r], tp) for r, tp in trk]
+
+        def reach(trk):          # how far (in nominal period) a track got
+            if not trk:
+                return 0.0
+            tn = np.array([p for p, _ in trk])
+            return float(np.log(1.0 / (f0 * tn.min())) if side == "short" else np.log(f0 * tn.max()))
+
+        first, second = (by_time, by_row) if abs(slope_UT) > 1.0 else (by_row, by_time)
+        trk = max((first(f0, t0, slope_UT), second(f0, t0, slope_UT)), key=reach)
+        if trk and reach(trk) < np.log(f_stop / f0 if side == "short" else f0 / f_stop) * 0.95:
+            # continue from the last point with both methods, keep the longer
+            Tl, tl = trk[-1]
+            pts = np.array(trk[-6:])
+            slope = slope_UT
+            if len(pts) >= 3 and np.ptp(np.log(pts[:, 0])) > 0:
+                slope = float(np.polyfit(np.log(pts[:, 0]), np.log(self.dist / pts[:, 1]), 1)[0])
+            more = max((by_time(1.0 / Tl, tl, slope), by_row(1.0 / Tl, tl, slope)), key=reach)
+            trk = trk + more
+        tn = np.array([p for p, _ in trk])
+        u = np.array([self.dist / tp for _, tp in trk])
+        return tn, u
 
     def _phase_window(self):
         """Phase velocities drawn: every 2*pi branch inside [min group velocity, 1.3 x max
