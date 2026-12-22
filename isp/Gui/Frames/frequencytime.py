@@ -536,8 +536,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 in_win[:] = True
             ref = np.max(power[:, in_win], axis=1, keepdims=True)
             global_db = 10. * np.log10(np.maximum(power, 1e-30) / np.max(power[:, in_win]))
-            scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30))
-
+            # we need to add this as an option
+            if self.normCB.isChecked():
+                scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30))
+            else:
+                scalogram2 = global_db.copy()
             global_db = np.clip(global_db, a_min=self.minlevelCB.value(), a_max=0)
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
             min_cwt = self.minlevelCB.value()
