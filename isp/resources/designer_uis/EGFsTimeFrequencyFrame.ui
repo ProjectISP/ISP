@@ -7,7 +7,7 @@
     <x>0</x>
     <y>0</y>
     <width>1725</width>
-    <height>1046</height>
+    <height>1069</height>
    </rect>
   </property>
   <layout class="QHBoxLayout" name="horizontalLayout" stretch="0,0">
@@ -160,31 +160,7 @@
           <set>Qt::AlignCenter</set>
          </property>
          <layout class="QGridLayout" name="gridLayout_5">
-          <item row="0" column="1" alignment="Qt::AlignHCenter">
-           <widget class="QLabel" name="label_12">
-            <property name="text">
-             <string>Min Vel</string>
-            </property>
-           </widget>
-          </item>
-          <item row="2" column="1">
-           <widget class="QCheckBox" name="ftCB">
-            <property name="text">
-             <string>Chop FT</string>
-            </property>
-            <property name="checked">
-             <bool>true</bool>
-            </property>
-           </widget>
-          </item>
-          <item row="0" column="2" alignment="Qt::AlignHCenter">
-           <widget class="QLabel" name="label_13">
-            <property name="text">
-             <string>Max Vel</string>
-            </property>
-           </widget>
-          </item>
-          <item row="1" column="2">
+          <item row="1" column="3">
            <widget class="QDoubleSpinBox" name="max_velDB">
             <property name="minimumSize">
              <size>
@@ -194,19 +170,6 @@
             </property>
             <property name="value">
              <double>4.500000000000000</double>
-            </property>
-           </widget>
-          </item>
-          <item row="1" column="1">
-           <widget class="QDoubleSpinBox" name="min_velDB">
-            <property name="minimumSize">
-             <size>
-              <width>0</width>
-              <height>20</height>
-             </size>
-            </property>
-            <property name="value">
-             <double>1.500000000000000</double>
             </property>
            </widget>
           </item>
@@ -229,6 +192,50 @@
             </item>
            </widget>
           </item>
+          <item row="1" column="1">
+           <widget class="QDoubleSpinBox" name="min_velDB">
+            <property name="minimumSize">
+             <size>
+              <width>0</width>
+              <height>20</height>
+             </size>
+            </property>
+            <property name="value">
+             <double>1.500000000000000</double>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="3" alignment="Qt::AlignHCenter">
+           <widget class="QLabel" name="label_13">
+            <property name="text">
+             <string>Max Vel</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="1" alignment="Qt::AlignHCenter">
+           <widget class="QLabel" name="label_12">
+            <property name="text">
+             <string>Min Vel</string>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="1">
+           <widget class="QCheckBox" name="ftCB">
+            <property name="text">
+             <string>Chop FT</string>
+            </property>
+            <property name="checked">
+             <bool>true</bool>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="3">
+           <widget class="QCheckBox" name="normCB">
+            <property name="text">
+             <string>Normalize Peridos</string>
+            </property>
+           </widget>
+          </item>
           <item row="2" column="0">
            <widget class="QComboBox" name="typeCB">
             <item>
@@ -241,13 +248,6 @@
               <string>Love</string>
              </property>
             </item>
-           </widget>
-          </item>
-          <item row="2" column="2">
-           <widget class="QCheckBox" name="normCB">
-            <property name="text">
-             <string>Normalize Peridos</string>
-            </property>
            </widget>
           </item>
          </layout>
@@ -421,7 +421,7 @@
           <set>Qt::AlignCenter</set>
          </property>
          <layout class="QGridLayout" name="gridLayout_2">
-          <item row="0" column="2" alignment="Qt::AlignVCenter">
+          <item row="0" column="3" alignment="Qt::AlignVCenter">
            <widget class="QLabel" name="label_18">
             <property name="sizePolicy">
              <sizepolicy hsizetype="Maximum" vsizetype="Preferred">
@@ -460,7 +460,7 @@
             </property>
            </widget>
           </item>
-          <item row="0" column="3">
+          <item row="0" column="4">
            <widget class="QSpinBox" name="numridgeSB">
             <property name="minimumSize">
              <size>
@@ -476,6 +476,13 @@
             </property>
             <property name="value">
              <number>3</number>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="5">
+           <widget class="QCheckBox" name="ridgesAlongPeriodCB">
+            <property name="text">
+             <string>Ridge Period</string>
             </property>
            </widget>
           </item>

@@ -83,16 +83,36 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.shortcut_whiten.activated.connect(self.toggle_whitening)
         self.shortcut_phase_view = pw.QShortcut(pqg.QKeySequence('Ctrl+M'), self)
         self.shortcut_phase_view.activated.connect(self.toggle_phase_view)
-        self.show_vel_ridges = True      # Ctrl+R: ridges searched along period (steep branches)
+        # Ridge set shown in the group-velocity map (exclusive):
+        #   checkbox ridgesAlongPeriodCB unchecked -> dots: maximum along velocity per period
+        #   checked                                -> pink triangles: maximum along period per
+        #                                             velocity (steep branches, water layers)
+        # Ctrl+R flips it. Without the checkbox in the .ui, Ctrl+R flips an attribute.
+        self.show_vel_ridges = False
         self.shortcut_vel_ridges = pw.QShortcut(pqg.QKeySequence('Ctrl+R'), self)
         self.shortcut_vel_ridges.activated.connect(self.toggle_vel_ridges)
+        if hasattr(self, "ridgesAlongPeriodCB"):
+            self.ridgesAlongPeriodCB.stateChanged.connect(self._ridge_mode_changed)
 
-    def toggle_vel_ridges(self):
-        """Ctrl+R: show / hide the ridges searched along period (magenta triangles)."""
-        self.show_vel_ridges = not getattr(self, "show_vel_ridges", True)
-        print("Ridges along period:", "ON" if self.show_vel_ridges else "OFF")
+    def _ridges_along_period(self):
+        cb = getattr(self, "ridgesAlongPeriodCB", None)
+        if cb is not None:
+            return bool(cb.isChecked())
+        return bool(getattr(self, "show_vel_ridges", False))
+
+    def _ridge_mode_changed(self, *args):
+        print("Ridges:", "along period (pink)" if self._ridges_along_period() else "along velocity (dots)")
         if self.tw_files.currentRow() >= 0:
             self.plot_seismogram()
+
+    def toggle_vel_ridges(self):
+        """Ctrl+R: dots (along velocity) <-> pink triangles (along period)."""
+        cb = getattr(self, "ridgesAlongPeriodCB", None)
+        if cb is not None:
+            cb.setChecked(not cb.isChecked())      # stateChanged redraws
+            return
+        self.show_vel_ridges = not getattr(self, "show_vel_ridges", False)
+        self._ridge_mode_changed()
 
     def toggle_whitening(self):
         """Ctrl+W: same group-velocity analysis on the whitened / un-whitened EGF."""
@@ -536,11 +556,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 in_win[:] = True
             ref = np.max(power[:, in_win], axis=1, keepdims=True)
             global_db = 10. * np.log10(np.maximum(power, 1e-30) / np.max(power[:, in_win]))
-            # we need to add this as an option
             if self.normCB.isChecked():
                 scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30))
             else:
-                scalogram2 = global_db.copy()
+                scalogram2 = global_db.copy()  # global maximum instead of per period
+
             global_db = np.clip(global_db, a_min=self.minlevelCB.value(), a_max=0)
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
             min_cwt = self.minlevelCB.value()
@@ -625,7 +645,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             # nominal period breaks into a comb of maxima spread over 1-2 km/s; at their
             # instantaneous period they fall on the dispersion curve (CPS synthetic, 500 km:
             # period error 2.5 % -> 0.6 % at the same U).
-            for k in range(self.numridgeSB.value()):
+            along_period = self._ridges_along_period()
+            for k in range(0 if along_period else self.numridgeSB.value()):
                 Ti = self._instantaneous_periods(self.periods, self.group_vel[k])
                 pts = ax.scatter(Ti, self.group_vel[k], c=self.colors[k], marker=".", s=60)
                 sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
@@ -634,8 +655,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
             # Ridges searched along PERIOD at each velocity (magenta triangles). On a steep
             # branch the maximum along period is sharp where the maximum along velocity is
-            # not: one clean point per velocity sample. Ctrl+R hides them.
-            if getattr(self, "show_vel_ridges", True) and getattr(self, "cwt_tf", None) is not None:
+            # not: one clean point per velocity sample. Checkbox / Ctrl+R selects the set.
+            if along_period and getattr(self, "cwt_tf", None) is not None:
                 Tn_r, U_r = [], []
                 for i_v in range(scalogram2.shape[0]):
                     row = scalogram2[i_v, :]
