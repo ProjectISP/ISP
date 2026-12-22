@@ -132,8 +132,9 @@ def instantaneous_frequency_at(tf_row: np.ndarray, freq: float, t_arr: np.ndarra
     f_inst = f - (dphi_g/dt)/(2*pi), with the slope fitted over +-half_width samples.
     Group velocities are best assigned to 1/f_inst (the classical FTAN correction):
     on synthetic correlations this halves the group-velocity error where the
-    spectrum is steep or the dispersion curve bends. Phase velocities are better
-    left at the nominal period."""
+    spectrum is steep or the dispersion curve bends. Phase velocities use it too
+    (omega of the pick), with the phase read on the nominal row: on steep branches
+    the nominal period gives the wrong omega."""
     if not np.isfinite(t0) or t0 < t_arr[0] or t0 > t_arr[-1]:
         return np.nan
     i = int(np.searchsorted(t_arr, t0))
@@ -147,7 +148,8 @@ def instantaneous_frequency_at(tf_row: np.ndarray, freq: float, t_arr: np.ndarra
 
 
 def phase_velocity_branches(periods, group_vel, phi, dist_km, piover4: float = 1.0,
-                            c_ref_periods=None, c_ref=None, n_branches: int = 10):
+                            c_ref_periods=None, c_ref=None, n_branches: int = 10,
+                            continuous: bool = True, c_window=None, max_branches: int = 400):
     """Phase-velocity candidates on 2*pi branches that are continuous in period.
 
     periods, group_vel, phi : picked periods [s], group velocities [km/s] and the
@@ -162,6 +164,15 @@ def phase_velocity_branches(periods, group_vel, phi, dist_km, piover4: float = 1
     from X = omega*t_g + phi + piover4*pi/4, made continuous across period by
     unwrapping the residual to the reference (or X itself), so a branch does not
     jump from one colour to another between neighbouring periods.
+
+    continuous=False gives the classic view: c_k = omega*dist / (X + 2*pi*k) with the
+    phase as measured (wrapped), k = -n/2 .. n/2-1, no unwrapping and no model. Same
+    values as the continuous view, only the k labels jump where the phase wraps.
+
+    c_window=(cmin, cmax): instead of n_branches around branch 0, return every branch
+    that enters [cmin, cmax] at some period (values outside set to NaN). Needed where
+    c/U is large (water layers: c/U ~ 2-3 at 10-15 s), where the true branch can be
+    20-40 cycles away from the one with c ~ U.
     """
     T = np.asarray(periods, dtype=float)
     U = np.asarray(group_vel, dtype=float)
@@ -177,7 +188,9 @@ def phase_velocity_branches(periods, group_vel, phi, dist_km, piover4: float = 1
         j_values = np.arange(-(n_branches // 2), n_branches - n_branches // 2)
         return np.full((n_branches, len(T)), np.nan), j_values, order
 
-    if c_ref is not None and c_ref_periods is not None:
+    if not continuous:
+        S = X.copy()
+    elif c_ref is not None and c_ref_periods is not None:
         cr = np.interp(Ts, np.asarray(c_ref_periods, float), np.asarray(c_ref, float),
                        left=np.nan, right=np.nan)
         # extrapolate flat outside the reference band (labelling only)
@@ -192,7 +205,7 @@ def phase_velocity_branches(periods, group_vel, phi, dist_km, piover4: float = 1
             S = S + 2.0 * np.pi * np.round(np.nanmedian(r_unw[ok]))
         else:
             c_ref = None
-    if c_ref is None or c_ref_periods is None:
+    if continuous and (c_ref is None or c_ref_periods is None):
         S = X.copy()
         S[ok] = np.unwrap(X[ok])
         # put branch 0 on the branch with c/U closest to 1.15 (typical fundamental mode)
@@ -200,11 +213,22 @@ def phase_velocity_branches(periods, group_vel, phi, dist_km, piover4: float = 1
         S = S + 2.0 * np.pi * np.round(np.nanmedian((target - S)[ok]) / (2.0 * np.pi))
 
     j_values = np.arange(-(n_branches // 2), n_branches - n_branches // 2)
-    out_sorted = np.full((n_branches, len(T)), np.nan)
+    if c_window is not None and ok.any():
+        cmin, cmax = float(c_window[0]), float(c_window[1])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            jlo = np.floor(np.nanmin((om * dist_km / cmax - S)[ok]) / (2.0 * np.pi))
+            jhi = np.ceil(np.nanmax((om * dist_km / cmin - S)[ok]) / (2.0 * np.pi))
+        jlo, jhi = int(jlo), int(jhi)
+        if jhi - jlo + 1 > max_branches:            # keep the branches nearest branch 0
+            jlo, jhi = max(jlo, -max_branches // 2), min(jhi, max_branches // 2)
+        j_values = np.arange(jlo, jhi + 1)
+    out_sorted = np.full((len(j_values), len(T)), np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         for i, j in enumerate(j_values):
             c = om * dist_km / (S + 2.0 * np.pi * j)
             c[c <= 0] = np.nan
+            if c_window is not None:
+                c[(c < c_window[0]) | (c > c_window[1])] = np.nan
             out_sorted[i] = c
     branches = np.full_like(out_sorted, np.nan)
     branches[:, order] = out_sorted
@@ -219,3 +243,39 @@ def instantaneous_frequency_hz(tf: np.ndarray, fs: float) -> np.ndarray:
     d = np.fft.ifft(2j * np.pi * f[None, :] * np.fft.fft(tf, axis=1), axis=1)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.abs(d / (2j * np.pi * tf))
+
+
+def whiten(data: np.ndarray, fs: float, fmin: float, fmax: float,
+           smooth_frac: float = 0.2, edge: float = 1.5, pad: float = 1.6) -> np.ndarray:
+    """Zero-phase spectral whitening of a correlation, for display and picking.
+
+    The amplitude spectrum is divided by its running mean (window = smooth_frac*fmin
+    Hz), flat over the analysed band [fmin, fmax] widened by `pad` (a taper right at
+    the band edge pulls the ridge inward: up to 5 % group error at the longest
+    period on synthetics; with pad 1.6 the error is below the unwhitened one), and
+    cosine-tapered to zero over a further factor `edge`; nothing is kept outside. The weight is real and positive, so
+    the phase is unchanged (zero lag stays put, phase velocities are unaffected);
+    only the relative weight of the periods changes, which moves the CWT ridge
+    where one period dominates the spectrum.
+    """
+    fmin, fmax = fmin / pad, fmax * pad
+    x = np.asarray(data, dtype=float)
+    n = len(x)
+    nfft = 1 << int(np.ceil(np.log2(2 * n)))
+    X = np.fft.rfft(x - x.mean(), nfft)
+    f = np.fft.rfftfreq(nfft, 1.0 / fs)
+    df = f[1] - f[0]
+    w = max(3, int(round(smooth_frac * fmin / df)) | 1)
+    amp = np.convolve(np.abs(X), np.ones(w) / w, mode="same")
+    lo, hi = fmin / edge, min(fmax * edge, f[-1])
+    weight = np.zeros_like(f)
+    band = (f >= fmin) & (f <= fmax)
+    weight[band] = 1.0
+    left = (f >= lo) & (f < fmin)
+    weight[left] = np.sin(0.5 * np.pi * (f[left] - lo) / (fmin - lo)) ** 2
+    right = (f > fmax) & (f <= hi)
+    if hi > fmax:
+        weight[right] = np.cos(0.5 * np.pi * (f[right] - fmax) / (hi - fmax)) ** 2
+    with np.errstate(invalid="ignore", divide="ignore"):
+        Xw = np.where(weight > 0, X * weight / np.maximum(amp, 1e-30 * amp.max()), 0.0)
+    return np.fft.irfft(Xw, nfft)[:n]

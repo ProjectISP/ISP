@@ -3,7 +3,7 @@ import pickle
 from PyQt5.QtCore import pyqtSlot
 from scipy.signal import find_peaks
 from isp.DataProcessing import SeismogramDataAdvanced, ConvolveWaveletScipy
-from isp.Gui import pw
+from isp.Gui import pw, pqg
 import matplotlib.pyplot as plt
 from isp.Gui.Frames import MatplotlibCanvas, MessageDialog
 from isp.Gui.Frames.parameters import ParametersSettings
@@ -77,6 +77,36 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         # shortcuts
         self.selectors_phase_vel = []
         self.selectors_group_vel = []
+        self.whiten_egf = False          # Ctrl+W: recompute the group velocity on the whitened EGF
+        self.phase_view_model = False    # Ctrl+M: phase branches unwrapped and labelled by the model
+        self.shortcut_whiten = pw.QShortcut(pqg.QKeySequence('Ctrl+W'), self)
+        self.shortcut_whiten.activated.connect(self.toggle_whitening)
+        self.shortcut_phase_view = pw.QShortcut(pqg.QKeySequence('Ctrl+M'), self)
+        self.shortcut_phase_view.activated.connect(self.toggle_phase_view)
+        self.show_vel_ridges = True      # Ctrl+R: ridges searched along period (steep branches)
+        self.shortcut_vel_ridges = pw.QShortcut(pqg.QKeySequence('Ctrl+R'), self)
+        self.shortcut_vel_ridges.activated.connect(self.toggle_vel_ridges)
+
+    def toggle_vel_ridges(self):
+        """Ctrl+R: show / hide the ridges searched along period (magenta triangles)."""
+        self.show_vel_ridges = not getattr(self, "show_vel_ridges", True)
+        print("Ridges along period:", "ON" if self.show_vel_ridges else "OFF")
+        if self.tw_files.currentRow() >= 0:
+            self.plot_seismogram()
+
+    def toggle_whitening(self):
+        """Ctrl+W: same group-velocity analysis on the whitened / un-whitened EGF."""
+        self.whiten_egf = not getattr(self, "whiten_egf", False)
+        print("EGF whitening:", "ON" if self.whiten_egf else "OFF")
+        if self.tw_files.currentRow() >= 0:
+            self.plot_seismogram()
+
+    def toggle_phase_view(self):
+        """Ctrl+M: classic coloured 2*pi branches <-> branches unwrapped along the model."""
+        self.phase_view_model = not getattr(self, "phase_view_model", False)
+        print("Phase view:", "model-unwrapped branches" if self.phase_view_model else "classic branches")
+        if getattr(self, "run_phase_vel_done", False):
+            self.run_phase_vel()
 
 
     def open_disp_proj(self):
@@ -117,17 +147,21 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
             if len(self.period_grp) and len(self.group_vel_def):
                 # group velocity assigned to the instantaneous period at the ridge (CWT only)
-                period_grp_save = self._instantaneous_periods(self.period_grp, self.group_vel_def)
+                period_grp_save = np.asarray(self.period_grp, dtype=float)   # already instantaneous
+                t_nom = getattr(self, "period_grp_nominal", None)
+                if t_nom is None or len(t_nom) != len(period_grp_save):
+                    t_nom = period_grp_save
                 o = np.argsort(period_grp_save)
                 self.project.project_dispersion[id_group] = {'period': [float(period_grp_save[i]) for i in o],
                                                              'velocity': [float(self.group_vel_def[i]) for i in o],
                                                              'geodetic': [dist, azim],
                                                              'power': [float(self.power[i]) for i in o],
-                                                             'period_nominal': [float(self.period_grp[i]) for i in o],
+                                                             'period_nominal': [float(t_nom[i]) for i in o],
                                                              # measured with the corrected code (no zero-lag
                                                              # taper, sub-sample ridge): never re-correct
                                                              'group_vel_corrected': {'native': True,
-                                                                                     'method': 'cwt_ridge_instantaneous_period'}}
+                                                                                     'method': 'cwt_ridge_instantaneous_period',
+                                                                                     'whitened': bool(getattr(self, "whiten_egf", False))}}
                 print("Saved Group Velocity: ", id_group)
 
             if len(self.period_phv) and len(self.phase_vel_def):
@@ -137,7 +171,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              # exact ridge phase. Any post-hoc fix must skip it.
                                                              'phase_vel_corrected': {'native': True,
                                                                                      'piover4': +1,
-                                                                                     'method': 'cwt_exact_ridge_phase'}}
+                                                                                     'method': 'cwt_exact_ridge_phase',
+                                                                                     'whitened': bool(getattr(self, "whiten_egf", False))}}
                 print("Saved Phase Velocity: ", id_phase)
 
             # saving stage
@@ -408,7 +443,12 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         # sample is used for Causal, Acausal and Both (the old Causal/Acausal trims
         # rounded half a sample).
         branch = self.causalCB.currentText()
-        tr.data = dcore.fold(tr1.data, branch=branch if branch in ("Causal", "Acausal") else "Both")
+        data2 = tr1.data
+        if getattr(self, "whiten_egf", False):
+            # zero-phase whitening of the two-sided EGF over the analysed band
+            data2 = dcore.whiten(tr1.data, fs, 1.0 / self.period_max_cwtDB.value(),
+                                 1.0 / self.period_min_cwtDB.value())
+        tr.data = dcore.fold(data2, branch=branch if branch in ("Causal", "Acausal") else "Both")
         # taper only the END of the one-sided trace. The CWT used to taper 5 % at both
         # ends; at the start (zero lag) that delays early arrivals: at 130 km the group
         # velocity came out 6 % (10 s) to 23 % (30 s) too low.
@@ -483,8 +523,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 in_win[:] = True
             ref = np.max(power[:, in_win], axis=1, keepdims=True)
             global_db = 10. * np.log10(np.maximum(power, 1e-30) / np.max(power[:, in_win]))
-            #scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30)) # by period
-            scalogram2 = global_db.copy()  # global maximum instead of per period
+            scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30))
 
             global_db = np.clip(global_db, a_min=self.minlevelCB.value(), a_max=0)
             scalogram2 = np.clip(scalogram2, a_min=self.minlevelCB.value(), a_max=0)
@@ -554,6 +593,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             dist = '{dist:.1f}'.format(dist=tr.stats.mseed['geodetic'][0] / 1000)
             azim = '{azim:.1f}'.format(azim=tr.stats.mseed['geodetic'][1])
             self.label_stats = tr.stats.station + "_" + tr.stats.channel +" Dist "+ str(dist) + " Azim "+str(azim)
+            if getattr(self, "whiten_egf", False):
+                self.label_stats += "  [whitened]"
             self.canvas_plot1.set_disp_label(0, self.label_stats)
 
             # Plot ridges and create lasso selectors
@@ -563,10 +604,37 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             self.periods = period[0, :]
             ax = self.canvas_plot1.get_axe(0)
 
+            # Ridges are drawn at the INSTANTANEOUS period of the CWT at the ridge (what is
+            # saved). On steep branches (water layer) the maximum along velocity at a fixed
+            # nominal period breaks into a comb of maxima spread over 1-2 km/s; at their
+            # instantaneous period they fall on the dispersion curve (CPS synthetic, 500 km:
+            # period error 2.5 % -> 0.6 % at the same U).
             for k in range(self.numridgeSB.value()):
+                Ti = self._instantaneous_periods(self.periods, self.group_vel[k])
+                pts = ax.scatter(Ti, self.group_vel[k], c=self.colors[k], marker=".", s=60)
+                sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
+                sel.T_nominal = np.asarray(self.periods, dtype=float)
+                self.selectors_group_vel.append(sel)
 
-                pts = ax.scatter(self.periods, self.group_vel[k], c=self.colors[k], marker=".", s=60)
-                self.selectors_group_vel.append(CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.]))
+            # Ridges searched along PERIOD at each velocity (magenta triangles). On a steep
+            # branch the maximum along period is sharp where the maximum along velocity is
+            # not: one clean point per velocity sample. Ctrl+R hides them.
+            if getattr(self, "show_vel_ridges", True) and getattr(self, "cwt_tf", None) is not None:
+                Tn_r, U_r = [], []
+                for i_v in range(scalogram2.shape[0]):
+                    row = scalogram2[i_v, :]
+                    pk, _ = find_peaks(row, height=(self.minlevelCB.value() + 1e-6, 0))
+                    for i_p in pk:
+                        Tn_r.append(self.period_single[i_p])
+                        U_r.append(self.vel_single[i_v])
+                if len(Tn_r):
+                    Tn_r = np.asarray(Tn_r, dtype=float)
+                    U_r = np.asarray(U_r, dtype=float)
+                    Ti_r = self._instantaneous_periods(Tn_r, U_r)
+                    pts = ax.scatter(Ti_r, U_r, c="magenta", marker="^", s=14, edgecolors="none")
+                    sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
+                    sel.T_nominal = Tn_r
+                    self.selectors_group_vel.append(sel)
 
 
         if selection == "Hilbert-Multiband":
@@ -701,19 +769,36 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.selectors_phase_vel = []
         self.phase_vel = []
 
-        # one colour per 2*pi branch; branch 0 (thicker) is the one nearest the reference
-        # model over the band. Points with c/U outside [1, 1.6] are greyed: not a
-        # fundamental-mode phase velocity for this group velocity.
+        model_view = getattr(self, "phase_view_model", False)
         cmap = plt.get_cmap("tab10")
         U = np.asarray(self.group_vel_def, dtype=float)
+        dense = len(j_values) > 12           # many branches (large c/U): smaller dots
+        s_small, s_big = (12, 40) if dense else (45, 90)
+        # ALL branches go into ONE scatter with ONE lasso: a LassoSelector per branch
+        # (tens of them over water layers) made the lasso crawl, since every selector
+        # redraws on each mouse move.
+        Tg = np.asarray(self.period_grp, dtype=float)
+        xs, ys, cols, sizes = [], [], [], []
         for i, j in enumerate(j_values):
             c = phase_vel_array[i, :]
-            with np.errstate(invalid="ignore"):
-                ratio = c / U
-            plausible = (ratio >= 1.0) & (ratio <= 1.6)
-            colors = [cmap(i % 10) if p else (0.75, 0.75, 0.75, 1.0) for p in plausible]
-            sizes = [90 if j == 0 else 45 for _ in plausible]
-            pts = ax2.scatter(self.period_grp, c, marker=".", s=sizes, c=colors)
+            ok = np.isfinite(c)
+            if not ok.any():
+                continue
+            if model_view:
+                # branch 0 (big dots) is the one nearest the reference model. Greyed:
+                # c < U or c > 3 U (c/U reaches 2-3 over water layers).
+                with np.errstate(invalid="ignore"):
+                    ratio = c / U
+                plausible = (ratio >= 1.0) & (ratio <= 3.0)
+                col = [cmap(i % 10) if p else (0.75, 0.75, 0.75, 1.0) for p in plausible[ok]]
+                sz = [s_big if j == 0 else s_small] * int(ok.sum())
+            else:
+                # classic view: one colour per k, phase as measured (wrapped)
+                col = [cmap(i % 10)] * int(ok.sum())
+                sz = [s_small if dense else 60] * int(ok.sum())
+            xs.extend(Tg[ok]); ys.extend(c[ok]); cols.extend(col); sizes.extend(sz)
+        if len(xs):
+            pts = ax2.scatter(xs, ys, marker=".", s=sizes, c=cols)
             self.selectors_phase_vel.append(CollectionLassoSelector(ax2, pts, [0.5, 0., 0.5, 1.]))
 
         # plotting corresponding group vel
@@ -743,7 +828,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             pass
 
         info = (self.typeCB.currentText() + " Fundamental mode " + "-.-" + "\n" + self.typeCB.currentText()
-                + " First mode " + "-" + "\nBig dots: branch nearest the model; grey: c/U outside [1, 1.6]")
+                + " First mode " + "-")
+        if model_view:
+            info += "\nModel-unwrapped (Ctrl+M): big dots = branch nearest the model; grey: c/U outside [1, 3]"
+        else:
+            info += "\nClassic 2pi branches (Ctrl+M: unwrap along the model)"
 
         self.canvas_plot1.set_plot_label(0, info)
         self.canvas_plot1.set_xlabel(0, "Period (s)")
@@ -763,17 +852,21 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         """Phase-velocity candidates for the picked group velocities.
 
         For each picked (T, U): the CWT phase is read exactly at t_g = dist/U on the
-        row of period T, and
+        row of the nominal period of the pick, and omega is that of the instantaneous
+        period (on steep branches the nominal period gives the wrong omega; CPS
+        synthetic: 0.2-0.3 % with the instantaneous period), and
             c_k = omega*dist / (omega*t_g + phi + pi/4 + 2*pi*k)
         (+pi/4: correlation as stacked; checked on synthetic noise correlations).
         Branches are made continuous across period (see dispersion_core)."""
         self.periods_now = []
         self.solutions = []
-        T = np.asarray(self.period_grp, dtype=float)
+        T = np.asarray(self.period_grp, dtype=float)          # instantaneous period
         U = np.asarray(self.group_vel_def, dtype=float)
+        Tn = getattr(self, "period_grp_nominal", None)
+        Tn = np.asarray(Tn, dtype=float) if Tn is not None and len(Tn) == len(T) else T
         phi = np.full(len(T), np.nan)
         for j in range(len(T)):
-            row = int(np.argmin(np.abs(self.cwt_freqs - 1.0 / T[j])))
+            row = int(np.argmin(np.abs(self.cwt_freqs - 1.0 / Tn[j])))
             phi[j] = dcore.phase_at_time(self.cwt_tf[row], self.cwt_freqs[row], self.cwt_t, self.dist / U[j])
         c_ref_T = c_ref = None
         curves = getattr(self, "all_curves", None)
@@ -782,8 +875,20 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             c_ref = np.asarray(curves["fundamental"]["PHV"], dtype=float)
         branches, j_values, _ = dcore.phase_velocity_branches(T, U, phi, self.dist, piover4=+1.0,
                                                               c_ref_periods=c_ref_T, c_ref=c_ref,
-                                                              n_branches=n_branches)
+                                                              n_branches=n_branches,
+                                                              continuous=getattr(self, "phase_view_model", False),
+                                                              c_window=self._phase_window())
         return branches, j_values
+
+    def _phase_window(self):
+        """Phase velocities drawn: every 2*pi branch inside [min group velocity, 1.3 x max
+        group velocity of the window]. Over water layers c/U reaches 2-3, so the true
+        branch can be tens of cycles from the one with c ~ U: a fixed set of 10 branches
+        around it misses it."""
+        try:
+            return (float(self.min_velDB.value()), 1.3 * float(self.max_velDB.value()))
+        except Exception:
+            return None
 
     def _instantaneous_periods(self, periods, group_vel):
         """Instantaneous period of the CWT at each picked group arrival; the nominal
@@ -933,18 +1038,26 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
         elif selector == "group":
             for group_collection in self.selectors_group_vel:
+                t_nom = getattr(group_collection, "T_nominal", None)
                 for idx_selected_group in group_collection.ind:
                     period = group_collection.xys[idx_selected_group][0]
                     vel = group_collection.xys[idx_selected_group][1]
-                    all_data.append((period, vel))
+                    if not (np.isfinite(period) and np.isfinite(vel)):
+                        continue
+                    tn = float(t_nom[idx_selected_group]) if t_nom is not None else float(period)
+                    all_data.append((period, vel, tn))
 
         # Sort the data based on the period
         if len(all_data) > 0:
+            all_data = [d if len(d) == 3 else (d[0], d[1], d[0]) for d in all_data]
             sorted_data = sorted(all_data, key=lambda x: x[0])
-            period, vel = map(list, zip(*sorted_data))
+            period, vel, t_nominal = map(list, zip(*sorted_data))
+            if selector == "group":
+                # nominal CWT period of each pick (row used for the phase and the power)
+                self.period_grp_nominal = t_nominal
 
-            for period_test, vel_test in zip(period, vel):
-                value, idx_period = self.find_nearest(self.period_single, period_test)
+            for period_test, vel_test, tn_test in zip(period, vel, t_nominal):
+                value, idx_period = self.find_nearest(self.period_single, tn_test)
                 value, idx_vel = self.find_nearest(self.vel_single, vel_test)
                 power.append(self.scalogram2[idx_vel, idx_period])
 
