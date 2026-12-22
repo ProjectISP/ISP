@@ -516,7 +516,13 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
             m = self.wavelets_param.value()
 
-            cw.setup_wavelet(wmin=wmin, wmax=wmax, tt=int(fs/f_min), fmin=f_min, fmax=f_max, nf=nf,
+            # Half-length of the wavelet kernel in SECONDS: 4 sigma of the longest Morlet
+            # (sigma_t = cycles / (2 pi f)). It was int(fs/f_min), i.e. it scaled with the
+            # sampling rate: fine at 5 Hz (5x the longest period) but at 1 Hz it cut the
+            # long-period wavelets at about 1 sigma (CPS synthetic: ridges up to 0.4 km/s off
+            # at 25-40 s).
+            tt = max(fs / f_min, 4.0 * max(wmin, wmax) / (2.0 * np.pi * f_min))
+            cw.setup_wavelet(wmin=wmin, wmax=wmax, tt=tt, fmin=f_min, fmax=f_max, nf=nf,
                                  use_wavelet=wavelet, m=m, decimate=False, taper=0)
 
             scalogram2 = cw.scalogram()      # complex CWT, rows = ascending frequency
