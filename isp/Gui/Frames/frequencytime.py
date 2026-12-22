@@ -145,6 +145,15 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 # (previously was computed the group vel)
                 self.period_phv, self.phase_vel_def, _ = self.get_def_velocities(selector="phase")
 
+            # station coordinates, same layout as the existing project entries:
+            # 'coords': [[lon1, lat1], [lon2, lat2]] (stack header: [lat1, lon1, lat2, lon2])
+            coords = None
+            try:
+                c = tr.stats.mseed['coordinates']
+                coords = [[float(c[1]), float(c[0])], [float(c[3]), float(c[2])]]
+            except Exception:
+                print("No station coordinates in the header of", file)
+
             if len(self.period_grp) and len(self.group_vel_def):
                 # group velocity assigned to the instantaneous period at the ridge (CWT only)
                 period_grp_save = np.asarray(self.period_grp, dtype=float)   # already instantaneous
@@ -162,6 +171,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              'group_vel_corrected': {'native': True,
                                                                                      'method': 'cwt_ridge_instantaneous_period',
                                                                                      'whitened': bool(getattr(self, "whiten_egf", False))}}
+                if coords is not None:
+                    self.project.project_dispersion[id_group]['coords'] = coords
                 print("Saved Group Velocity: ", id_group)
 
             if len(self.period_phv) and len(self.phase_vel_def):
@@ -173,6 +184,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                                                      'piover4': +1,
                                                                                      'method': 'cwt_exact_ridge_phase',
                                                                                      'whitened': bool(getattr(self, "whiten_egf", False))}}
+                if coords is not None:
+                    self.project.project_dispersion[id_phase]['coords'] = coords
                 print("Saved Phase Velocity: ", id_phase)
 
             # saving stage
