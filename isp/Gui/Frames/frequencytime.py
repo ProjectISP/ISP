@@ -83,31 +83,69 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.shortcut_whiten.activated.connect(self.toggle_whitening)
         self.shortcut_phase_view = pw.QShortcut(pqg.QKeySequence('Ctrl+M'), self)
         self.shortcut_phase_view.activated.connect(self.toggle_phase_view)
-        # Ridge set shown in the group-velocity map (exclusive):
-        #   checkbox ridgesAlongPeriodCB unchecked -> dots: maximum along velocity per period
-        #   checked                                -> pink triangles: maximum along period per
-        #                                             velocity (steep branches, water layers)
-        # Ctrl+R flips it. Without the checkbox in the .ui, Ctrl+R flips an attribute.
-        self.show_vel_ridges = False
+        # Ridge sets shown in the group-velocity map, three modes (Ctrl+R cycles):
+        #   "dots"      maximum along velocity per period (flat parts)
+        #   "triangles" maximum along period per velocity (steep parts, water layers)
+        #   "both"      both sets; one lasso selects from both and the pick is merged
+        #               (triangles where the curve is steep, dots where it is flat, one
+        #               point per period bin, isolated points dropped)
+        # Widget ridgesAlongPeriodCB (optional): QComboBox with the 3 items in this order,
+        # or a QCheckBox (made tri-state: unchecked dots, checked triangles, partial both).
+        self.ridge_mode = "dots"
         self.shortcut_vel_ridges = pw.QShortcut(pqg.QKeySequence('Ctrl+R'), self)
         self.shortcut_vel_ridges.activated.connect(self.toggle_vel_ridges)
+        cb = getattr(self, "ridgesAlongPeriodCB", None)
+        if cb is not None:
+            if hasattr(cb, "setTristate"):
+                cb.setTristate(True)
+                cb.stateChanged.connect(self._ridge_mode_changed)
+            elif hasattr(cb, "currentIndexChanged"):
+                cb.currentIndexChanged.connect(self._ridge_mode_changed)
         self.pm_on = False               # Ctrl+F: phase-matched filter from the group pick
         self.pm_T = self.pm_U = None
         self.shortcut_phase_match = pw.QShortcut(pqg.QKeySequence('Ctrl+F'), self)
         self.shortcut_phase_match.activated.connect(self.toggle_phase_match)
-        if hasattr(self, "ridgesAlongPeriodCB"):
-            self.ridgesAlongPeriodCB.stateChanged.connect(self._ridge_mode_changed)
 
-    def _ridges_along_period(self):
+    _RIDGE_MODES = ("dots", "triangles", "both")
+
+    def _get_ridge_mode(self):
         cb = getattr(self, "ridgesAlongPeriodCB", None)
-        if cb is not None:
-            return bool(cb.isChecked())
-        return bool(getattr(self, "show_vel_ridges", False))
+        if cb is not None and hasattr(cb, "checkState"):
+            st = cb.checkState()
+            st = int(getattr(st, "value", st))
+            return {0: "dots", 1: "both", 2: "triangles"}.get(st, "dots")
+        if cb is not None and hasattr(cb, "currentIndex"):
+            i = int(cb.currentIndex())
+            return self._RIDGE_MODES[i] if 0 <= i < 3 else "dots"
+        mode = getattr(self, "ridge_mode", None)
+        if mode is None:                 # older attribute
+            mode = "triangles" if getattr(self, "show_vel_ridges", False) else "dots"
+        return mode
+
+    def _ridges_along_period(self):      # kept for compatibility
+        return self._get_ridge_mode() != "dots"
 
     def _ridge_mode_changed(self, *args):
-        print("Ridges:", "along period (pink)" if self._ridges_along_period() else "along velocity (dots)")
+        print("Ridges:", self._get_ridge_mode())
         if self.tw_files.currentRow() >= 0:
             self.plot_seismogram()
+
+    def toggle_vel_ridges(self):
+        """Ctrl+R: dots -> triangles -> both -> dots."""
+        nxt = self._RIDGE_MODES[(self._RIDGE_MODES.index(self._get_ridge_mode()) + 1) % 3]
+        cb = getattr(self, "ridgesAlongPeriodCB", None)
+        if cb is not None and hasattr(cb, "setCheckState"):
+            # Qt.CheckState taken from the widget itself (works with PyQt5 and PyQt6,
+            # no module-level Qt import needed): 0 unchecked, 1 partial, 2 checked
+            CS = type(cb.checkState())
+            cb.setCheckState(CS({"dots": 0, "both": 1, "triangles": 2}[nxt]))   # redraws
+            return
+        if cb is not None and hasattr(cb, "setCurrentIndex"):
+            cb.setCurrentIndex(self._RIDGE_MODES.index(nxt))                # redraws
+            return
+        self.ridge_mode = nxt
+        self.show_vel_ridges = None
+        self._ridge_mode_changed()
 
     def toggle_phase_match(self):
         """Ctrl+F: phase-matched filter from the current group-velocity pick (as CPS
@@ -138,15 +176,6 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             return self.tw_files.item(self.tw_files.currentRow(), 0).data(0)
         except Exception:
             return None
-
-    def toggle_vel_ridges(self):
-        """Ctrl+R: dots (along velocity) <-> pink triangles (along period)."""
-        cb = getattr(self, "ridgesAlongPeriodCB", None)
-        if cb is not None:
-            cb.setChecked(not cb.isChecked())      # stateChanged redraws
-            return
-        self.show_vel_ridges = not getattr(self, "show_vel_ridges", False)
-        self._ridge_mode_changed()
 
     def toggle_whitening(self):
         """Ctrl+W: same group-velocity analysis on the whitened / un-whitened EGF."""
@@ -220,6 +249,9 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              'geodetic': [dist, azim],
                                                              'power': [float(self.power[i]) for i in o],
                                                              'period_nominal': [float(t_nom[i]) for i in o],
+                                                             'ridge_source': [
+                                                                 {"dots": "along_velocity", "tri": "along_period"}.get(k, "other")
+                                                                 for k in (lambda kk: [kk[i] for i in o] if kk is not None and len(kk) == len(period_grp_save) else ["dots"] * len(o))(getattr(self, "period_grp_kind", None))],
                                                              # measured with the corrected code (no zero-lag
                                                              # taper, sub-sample ridge): never re-correct
                                                              'group_vel_corrected': {'native': True,
@@ -616,7 +648,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 in_win[:] = True
             ref = np.max(power[:, in_win], axis=1, keepdims=True)
             global_db = 10. * np.log10(np.maximum(power, 1e-30) / np.max(power[:, in_win]))
-            if self.normCB.isChecked():
+            if getattr(self, "normCB", None) is not None and self.normCB.isChecked():
                 scalogram2 = 10. * np.log10(np.maximum(power, 1e-30) / np.maximum(ref, 1e-30))
             else:
                 scalogram2 = global_db.copy()  # global maximum instead of per period
@@ -712,12 +744,14 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             # nominal period breaks into a comb of maxima spread over 1-2 km/s; at their
             # instantaneous period they fall on the dispersion curve (CPS synthetic, 500 km:
             # period error 2.5 % -> 0.6 % at the same U).
-            along_period = self._ridges_along_period()
-            for k in range(0 if along_period else self.numridgeSB.value()):
+            mode = self._get_ridge_mode()
+            along_period = mode in ("triangles", "both")
+            for k in range(self.numridgeSB.value() if mode in ("dots", "both") else 0):
                 Ti = self._instantaneous_periods(self.periods, self.group_vel[k])
                 pts = ax.scatter(Ti, self.group_vel[k], c=self.colors[k], marker=".", s=60)
                 sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
                 sel.T_nominal = np.asarray(self.periods, dtype=float)
+                sel.kind = "dots"
                 self.selectors_group_vel.append(sel)
 
             # Ridges searched along PERIOD at each velocity (magenta triangles). On a steep
@@ -738,6 +772,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                     pts = ax.scatter(Ti_r, U_r, c="magenta", marker="^", s=14, edgecolors="none")
                     sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
                     sel.T_nominal = Tn_r
+                    sel.kind = "tri"
                     self.selectors_group_vel.append(sel)
 
 
@@ -910,6 +945,13 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         # plotting corresponding group vel (picked) and the automatic extension (dotted)
         self.canvas_plot1.plot(self.period_grp,  self.group_vel_def, axes_index=0, clear_plot=False,
                                 linewidth=1.0, linestyle="-.", label="Ref. Group Velocity")
+        # plausibility guides for the fundamental mode: c = U and c = 3 U (phase faster
+        # than group, c/U up to ~3 over water layers); do not pick outside them
+        o = np.argsort(self.ph_T)
+        Tg_s, Ug_s = np.asarray(self.ph_T)[o], np.asarray(self.ph_U)[o]
+        ax2.plot(Tg_s, Ug_s, color="0.35", lw=1.0, ls=":", zorder=1, label="c = U")
+        ax2.plot(Tg_s, 3.0 * Ug_s, color="0.35", lw=1.0, ls="--", zorder=1, label="c = 3U")
+        ax2.fill_between(Tg_s, Ug_s, 3.0 * Ug_s, color="0.85", alpha=0.25, lw=0, zorder=0)
         ext = np.asarray(self.ph_ext, dtype=bool)
         if ext.any():
             ax2.plot(np.asarray(self.ph_T)[ext], np.asarray(self.ph_U)[ext], ".", color="k", ms=3,
@@ -1252,24 +1294,35 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         elif selector == "group":
             for group_collection in self.selectors_group_vel:
                 t_nom = getattr(group_collection, "T_nominal", None)
+                knd = getattr(group_collection, "kind", "dots")
                 for idx_selected_group in group_collection.ind:
                     period = group_collection.xys[idx_selected_group][0]
                     vel = group_collection.xys[idx_selected_group][1]
                     if not (np.isfinite(period) and np.isfinite(vel)):
                         continue
                     tn = float(t_nom[idx_selected_group]) if t_nom is not None else float(period)
-                    all_data.append((period, vel, tn))
+                    all_data.append((period, vel, tn, knd))
 
         # Sort the data based on the period
         if len(all_data) > 0:
-            all_data = [d if len(d) == 3 else (d[0], d[1], d[0]) for d in all_data]
+            all_data = [d if len(d) == 4 else (d[0], d[1], d[0], "phase") for d in all_data]
+            if selector == "group" and len({d[3] for d in all_data}) > 1 and len(all_data) >= 3:
+                # picked on both ridge sets: one clean curve (see dcore.merge_ridge_picks)
+                Ts = np.array([d[0] for d in all_data], dtype=float)
+                bin_dlnT = 0.5 * np.log(self.period_max_cwtDB.value() / self.period_min_cwtDB.value()) \
+                    / max(self.atomsSB.value() - 1, 1)
+                keep = dcore.merge_ridge_picks(Ts, [d[1] for d in all_data], [d[3] for d in all_data],
+                                               bin_dlnT)
+                print("Merged pick: %d of %d points kept" % (len(keep), len(all_data)))
+                all_data = [all_data[i] for i in keep]
             sorted_data = sorted(all_data, key=lambda x: x[0])
-            period, vel, t_nominal = map(list, zip(*sorted_data))
+            period, vel, t_nominal, kinds = map(list, zip(*sorted_data))
             if selector == "group":
                 # nominal CWT period of each pick (row used for the phase and the power)
                 self.period_grp_nominal = t_nominal
+                self.period_grp_kind = kinds
 
-            for period_test, vel_test, tn_test in zip(period, vel, t_nominal):
+            for period_test, vel_test, tn_test, _k in zip(period, vel, t_nominal, kinds):
                 value, idx_period = self.find_nearest(self.period_single, tn_test)
                 value, idx_vel = self.find_nearest(self.vel_single, vel_test)
                 power.append(self.scalogram2[idx_vel, idx_period])

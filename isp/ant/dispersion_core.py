@@ -426,3 +426,56 @@ def phase_match_clean(data: np.ndarray, fs: float, dist_km: float, periods, grou
     W[hi] = np.cos(0.5 * np.pi * (f[hi] - f_hi) / (f_hi * blend - f_hi)) ** 2
     clean = np.fft.irfft(W * Xc + (1.0 - W) * X, nfft)[:n]
     return clean, comp[:n], t_ref
+
+
+def merge_ridge_picks(T, U, kind, bin_dlnT: float, slope_thr: float = 1.0,
+                      outlier_dlnU: float = 0.05, outlier_dlnT: float = 0.03):
+    """Merge a group pick made on both ridge sets ("dots" = maximum along velocity,
+    "tri" = maximum along period) into one clean curve. Returns the indices kept.
+
+    1. Trend: median ln U in bins of width bin_dlnT in ln T, local slope
+       s = d ln U / d ln T from it (smoothed over 5 bins).
+    2. Isolated points: dropped if they are off the trend by more than outlier_dlnU in
+       ln U AND, measured along the curve, by more than outlier_dlnT in ln T.
+    3. Where both kinds share a bin, keep the triangles if |s| > slope_thr (steep:
+       sharp along period) and the dots otherwise (flat: sharp along velocity).
+    4. One point per bin (bins of width bin_dlnT in ln T where the curve is flat, in ln U
+       where it is steep): the one closest to the median of the kept points.
+    """
+    T = np.asarray(T, dtype=float)
+    U = np.asarray(U, dtype=float)
+    kind = np.asarray(kind)
+    lT, lU = np.log(T), np.log(U)
+    b = np.floor((lT - lT.min()) / bin_dlnT).astype(int)
+    ub = np.unique(b)
+    cb = np.array([np.median(lT[b == k]) for k in ub])
+    mb = np.array([np.median(lU[b == k]) for k in ub])
+    if len(ub) >= 3:
+        # smooth the binned trend (running median over 5 bins)
+        ms = np.array([np.median(mb[max(0, i - 2):i + 3]) for i in range(len(mb))])
+        sb = np.gradient(ms, cb)
+        sb = np.array([np.median(sb[max(0, i - 2):i + 3]) for i in range(len(sb))])
+    else:
+        ms, sb = mb, np.zeros_like(mb)
+    trend = np.interp(lT, cb, ms)
+    slope = np.interp(lT, cb, sb)
+    dlnU = lU - trend
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dlnT_along = np.abs(dlnU) / np.maximum(np.abs(slope), 1e-6)
+    good = ~((np.abs(dlnU) > outlier_dlnU) & (dlnT_along > outlier_dlnT))
+    # thinning bins along the curve: in ln T where it is flat, in ln U where it is steep
+    # (a steep climb spans few period bins but many velocity bins)
+    steep_pt = np.abs(slope) > slope_thr
+    key = np.where(steep_pt, 10 ** 7 + np.floor((lU - lU.min()) / bin_dlnT), b).astype(np.int64)
+    keep = []
+    for k in np.unique(key):
+        idx = np.where((key == k) & good)[0]
+        if len(idx) == 0:
+            continue
+        kinds = set(kind[idx])
+        if len(kinds) > 1:
+            steep = abs(np.median(slope[idx])) > slope_thr
+            idx = idx[kind[idx] == ("tri" if steep else "dots")]
+        med = np.median(lU[idx])
+        keep.append(int(idx[np.argmin(np.abs(lU[idx] - med))]))
+    return np.array(sorted(keep, key=lambda i: T[i]), dtype=int)
