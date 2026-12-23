@@ -105,6 +105,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.pm_T = self.pm_U = None
         self.shortcut_phase_match = pw.QShortcut(pqg.QKeySequence('Ctrl+F'), self)
         self.shortcut_phase_match.activated.connect(self.toggle_phase_match)
+        # Ctrl+B: select the whole phase branch under the mouse (Ctrl+Shift+B: add it)
+        self.shortcut_branch = pw.QShortcut(pqg.QKeySequence('Ctrl+B'), self)
+        self.shortcut_branch.activated.connect(lambda: self.select_branch_at_mouse(add=False))
+        self.shortcut_branch_add = pw.QShortcut(pqg.QKeySequence('Ctrl+Shift+B'), self)
+        self.shortcut_branch_add.activated.connect(lambda: self.select_branch_at_mouse(add=True))
 
     _RIDGE_MODES = ("dots", "triangles", "both")
 
@@ -129,6 +134,43 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         print("Ridges:", self._get_ridge_mode())
         if self.tw_files.currentRow() >= 0:
             self.plot_seismogram()
+
+    def _on_phase_mouse(self, event):
+        if event.inaxes is getattr(self, "ph_axes", None) and event.x is not None:
+            self._ph_mouse = (float(event.x), float(event.y))
+
+    def select_branch_at_mouse(self, add=False):
+        """Ctrl+B: select every point of the 2*pi branch nearest the mouse in the phase
+        plot, the shaded 15 % extension included (Ctrl+Shift+B adds it to the selection)."""
+        sels = getattr(self, "selectors_phase_vel", [])
+        if not sels or getattr(self, "ph_point_branch", None) is None:
+            return
+        if getattr(self, "_ph_mouse", None) is None:
+            print("Ctrl+B: move the mouse over the phase plot first")
+            return
+        sel = sels[-1]
+        ax = self.ph_axes
+        xy = ax.transData.transform(np.asarray(sel.xys, dtype=float))     # data -> pixels
+        d2 = (xy[:, 0] - self._ph_mouse[0]) ** 2 + (xy[:, 1] - self._ph_mouse[1]) ** 2
+        d2[~np.isfinite(d2)] = np.inf
+        if not np.isfinite(d2).any():
+            return
+        j = self.ph_point_branch[int(np.argmin(d2))]
+        idx = np.where(self.ph_point_branch == j)[0]
+        if add and len(sel.ind):
+            idx = np.unique(np.concatenate([np.asarray(sel.ind, dtype=int), idx]))
+        sel.ind = idx
+        fc = getattr(sel, "fc", None)
+        if fc is None:
+            fc = np.array(sel.collection.get_facecolors())
+            if len(fc) == 1:
+                fc = np.tile(fc, (len(sel.xys), 1))
+            sel.fc = fc
+        fc[:, -1] = getattr(sel, "alpha_other", 0.3)
+        fc[idx, -1] = 1
+        sel.collection.set_facecolors(fc)
+        sel.collection.figure.canvas.draw_idle()
+        print("Branch k = %d selected: %d points" % (j, len(idx)))
 
     def toggle_vel_ridges(self):
         """Ctrl+R: dots -> triangles -> both -> dots."""
@@ -250,7 +292,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                              'power': [float(self.power[i]) for i in o],
                                                              'period_nominal': [float(t_nom[i]) for i in o],
                                                              'ridge_source': [
-                                                                 {"dots": "along_velocity", "tri": "along_period"}.get(k, "other")
+                                                                 {"dots": "along_velocity", "tri": "along_period", "blend": "blended"}.get(k, "other")
                                                                  for k in (lambda kk: [kk[i] for i in o] if kk is not None and len(kk) == len(period_grp_save) else ["dots"] * len(o))(getattr(self, "period_grp_kind", None))],
                                                              # measured with the corrected code (no zero-lag
                                                              # taper, sub-sample ridge): never re-correct
@@ -919,7 +961,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         # (tens of them over water layers) made the lasso crawl, since every selector
         # redraws on each mouse move.
         Tg = np.asarray(self.ph_T, dtype=float)
-        xs, ys, cols, sizes = [], [], [], []
+        xs, ys, cols, sizes, bj = [], [], [], [], []
         for i, j in enumerate(j_values):
             c = phase_vel_array[i, :]
             ok = np.isfinite(c)
@@ -938,9 +980,23 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 col = [cmap(i % 10)] * int(ok.sum())
                 sz = [s_small if dense else 60] * int(ok.sum())
             xs.extend(Tg[ok]); ys.extend(c[ok]); cols.extend(col); sizes.extend(sz)
+            q = getattr(self, "ph_cont_offset", None)
+            q = q[ok] if q is not None and len(q) == len(ok) else 0
+            bj.extend(list(int(j) + np.asarray(q, dtype=int) * np.ones(int(ok.sum()), dtype=int)))
+        self.ph_point_branch = np.asarray(bj, dtype=int)   # branch k of every phase point
+        self.ph_axes = ax2
         if len(xs):
             pts = ax2.scatter(xs, ys, marker=".", s=sizes, c=cols)
             self.selectors_phase_vel.append(CollectionLassoSelector(ax2, pts, [0.5, 0., 0.5, 1.]))
+        # remember the mouse position over the phase plot (Ctrl+B selects the branch there)
+        canvas = ax2.figure.canvas
+        if getattr(self, "_ph_motion_cid", None) is not None:
+            try:
+                canvas.mpl_disconnect(self._ph_motion_cid)
+            except Exception:
+                pass
+        self._ph_mouse = None
+        self._ph_motion_cid = canvas.mpl_connect("motion_notify_event", self._on_phase_mouse)
 
         # plotting corresponding group vel (picked) and the automatic extension (dotted)
         self.canvas_plot1.plot(self.period_grp,  self.group_vel_def, axes_index=0, clear_plot=False,
@@ -1038,6 +1094,21 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                                                               n_branches=n_branches,
                                                               continuous=getattr(self, "phase_view_model", False),
                                                               c_window=self._phase_window())
+        # continuous identity of each displayed branch point (Ctrl+B): in the classic view
+        # the label k jumps where the phase wraps; q = (X - S_continuous) / 2 pi per point
+        # turns it into the label of the continuous (unwrapped) branch
+        try:
+            kw = dict(piover4=+1.0, c_ref_periods=c_ref_T, c_ref=c_ref, n_branches=1)
+            c_cls, _, _ = dcore.phase_velocity_branches(T, U, phi, self.dist, continuous=False, **kw)
+            c_cnt, _, _ = dcore.phase_velocity_branches(T, U, phi, self.dist, continuous=True, **kw)
+            om = 2.0 * np.pi / T
+            with np.errstate(invalid="ignore", divide="ignore"):
+                q = (om * self.dist / c_cls[0] - om * self.dist / c_cnt[0]) / (2.0 * np.pi)
+            self.ph_cont_offset = np.where(np.isfinite(q), np.round(q), 0).astype(int)
+            if getattr(self, "phase_view_model", False):
+                self.ph_cont_offset[:] = 0     # displayed branches are already continuous
+        except Exception:
+            self.ph_cont_offset = np.zeros(len(T), dtype=int)
         return branches, j_values
 
     # fraction of the picked period range added on each side for the phase velocity
@@ -1311,10 +1382,11 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
                 Ts = np.array([d[0] for d in all_data], dtype=float)
                 bin_dlnT = 0.5 * np.log(self.period_max_cwtDB.value() / self.period_min_cwtDB.value()) \
                     / max(self.atomsSB.value() - 1, 1)
-                keep = dcore.merge_ridge_picks(Ts, [d[1] for d in all_data], [d[3] for d in all_data],
-                                               bin_dlnT)
-                print("Merged pick: %d of %d points kept" % (len(keep), len(all_data)))
-                all_data = [all_data[i] for i in keep]
+                T_m, U_m, src, k_m = dcore.merge_ridge_picks(Ts, [d[1] for d in all_data],
+                                                             [d[3] for d in all_data], bin_dlnT)
+                print("Merged pick: %d points from %d selected (%d blended)"
+                      % (len(T_m), len(all_data), k_m.count("blend")))
+                all_data = [(float(t), float(u), all_data[i][2], k) for t, u, i, k in zip(T_m, U_m, src, k_m)]
             sorted_data = sorted(all_data, key=lambda x: x[0])
             period, vel, t_nominal, kinds = map(list, zip(*sorted_data))
             if selector == "group":
