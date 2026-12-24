@@ -134,11 +134,42 @@ class noise_processing:
         self.mpf.show()
 
 
-    def get_disp(self, type, phaseMacthmodel):
+    @staticmethod
+    def custom_curve_paths(custom_dir, file_name, pair=None):
+        """Reference curves of one EGF for the "custom" model: files made by
+        make_path_models.py, <EGF file name>_fundamental_mode.txt and
+        <EGF file name>_first_mode.txt in custom_dir. If they are missing, any file of the
+        same station pair (other component, either station order) is used. Returns
+        [fundamental, first] paths, or None."""
+        import glob
+        if not custom_dir or not os.path.isdir(custom_dir):
+            return None
+        cands = []
+        if file_name:
+            cands.append(os.path.join(custom_dir, file_name))
+        if pair:
+            parts = pair.split("_")
+            names = [pair] + (["_".join(parts[::-1])] if len(parts) == 2 else [])
+            for nm in names:
+                for f in sorted(glob.glob(os.path.join(custom_dir, "*%s*_fundamental_mode.txt" % nm))):
+                    cands.append(f[:-len("_fundamental_mode.txt")])
+        for c in cands:
+            fund, first = c + "_fundamental_mode.txt", c + "_first_mode.txt"
+            if os.path.isfile(fund) and os.path.isfile(first):
+                return [fund, first]
+        return None
+
+    def get_disp(self, type, phaseMacthmodel, custom_dir=None, file_name=None, pair=None):
 
         curves = []
         modes = ["fundamental", "first"]
-        if phaseMacthmodel == "ak-135f":
+        if str(phaseMacthmodel).lower().startswith("custom"):
+            paths = self.custom_curve_paths(custom_dir, file_name, pair)
+            if paths is None:
+                print("Custom model: no curves for", file_name, "in", custom_dir)
+                return {}
+            curves = paths            # absolute paths (os.path.join keeps them as they are)
+        elif phaseMacthmodel == "ak-135f":
             curves = ["ak135_earth_velocity_fundamental_mode.txt", "ak135_earth_velocity_first_mode.txt"]
 
         elif phaseMacthmodel == "ak-135f (Ocean-shallow waters)":
@@ -173,9 +204,22 @@ class noise_processing:
 
         return all_curves
 
-    def __get_reference_disp(self, type, phaseMacthmodel, fft_bins):
+    def __get_reference_disp(self, type, phaseMacthmodel, fft_bins, custom_dir=None, file_name=None,
+                             pair=None):
 
-        if phaseMacthmodel == "ak-135f":
+        if str(phaseMacthmodel).lower().startswith("custom"):
+            # path-specific model (make_path_models.py): fundamental mode
+            paths = self.custom_curve_paths(custom_dir, file_name, pair)
+            if paths is None:
+                raise FileNotFoundError("Custom model: no curves for %s in %s" % (file_name, custom_dir))
+            df = pd.read_csv(paths[0])
+            freq_ref = 1/(df['period'].to_numpy())
+            if type == "Rayleigh":
+                vel = df['phase_velocity_rayleigh'].to_numpy()
+            if type == "Love":
+                vel = df['phase_velocity_love'].to_numpy()
+
+        elif phaseMacthmodel == "ak-135f":
 
             path = os.path.join(DISP_REF_CURVES, "ak135_earth_velocity_first_mode.txt")
             df = pd.read_csv(path)
@@ -292,7 +336,8 @@ class noise_processing:
 
         return m, n, R2, p, y_model, model, c, t_critical, resid, chi2_red, std_err, ci, pi, x_new, y_new
 
-    def phase_matched_filter(self, type, phaseMacthmodel, distance, filter_parameter=2):
+    def phase_matched_filter(self, type, phaseMacthmodel, distance, filter_parameter=2,
+                             custom_dir=None, file_name=None, pair=None):
 
         distance = distance/1000
         #reference_c es un scipy.interpolate.interp1d
@@ -303,7 +348,8 @@ class noise_processing:
 
         fft = np.fft.rfft(signal)
         fft_bins = np.fft.rfftfreq(len(signal), d=dt)
-        freq_ref, reference_disp_phase_vel = self.__get_reference_disp(type, phaseMacthmodel, fft_bins)
+        freq_ref, reference_disp_phase_vel = self.__get_reference_disp(type, phaseMacthmodel, fft_bins,
+                                                                        custom_dir, file_name, pair)
 
         # Compute and apply the phase correction and time shifts, return to the time domain 2*pi*[distance/phase_Vel]
         #phase_correction = np.exp(1j * 2 * np.pi * fft_bins * np.divide(distance, reference_disp_phase_vel(fft_bins), out=np.zeros_like(fft_bins),

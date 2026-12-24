@@ -32,7 +32,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
         self.solutions = []
         self.periods_now = []
-        self.colors = ["white", "green", "black"]
+        # one colour per ridge (cycled if more ridges are asked for)
+        self.colors = ["white", "green", "black", "orange", "cyan", "yellow", "red", "blue"]
         self._stations_info = {}
         self.parameters = ParametersSettings()
 
@@ -105,6 +106,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         self.pm_T = self.pm_U = None
         self.shortcut_phase_match = pw.QShortcut(pqg.QKeySequence('Ctrl+F'), self)
         self.shortcut_phase_match.activated.connect(self.toggle_phase_match)
+        # "custom" reference model: path-specific curves (make_path_models.py) from a folder
+        self._setup_custom_model()
         # Ctrl+B: select the whole phase branch under the mouse (Ctrl+Shift+B: add it)
         self.shortcut_branch = pw.QShortcut(pqg.QKeySequence('Ctrl+B'), self)
         self.shortcut_branch.activated.connect(lambda: self.select_branch_at_mouse(add=False))
@@ -212,6 +215,63 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             return
         if self.tw_files.currentRow() >= 0:
             self.plot_seismogram()
+
+    CUSTOM = "custom"
+    CUSTOM_SET = "custom: choose folder..."
+
+    def _setup_custom_model(self):
+        cb = getattr(self, "phaseMacthmodelCB", None)
+        if cb is None:
+            return
+        for item in (self.CUSTOM, self.CUSTOM_SET):
+            if cb.findText(item) < 0:
+                cb.addItem(item)
+        try:
+            from isp.Gui import user_preferences
+            self.custom_model_dir = user_preferences.value("custom_model_dir", "") or None
+        except Exception:
+            self.custom_model_dir = None
+        cb.activated.connect(self._on_model_chosen)
+
+    def _ask_custom_dir(self):
+        d = pw.QFileDialog.getExistingDirectory(self, "Folder with the custom (per-path) models",
+                                                self.custom_model_dir or "")
+        if d:
+            self.custom_model_dir = d
+            try:
+                from isp.Gui import user_preferences
+                user_preferences.setValue("custom_model_dir", d)
+            except Exception:
+                pass
+            print("Custom models:", d)
+        return bool(d)
+
+    def _on_model_chosen(self, *args):
+        cb = self.phaseMacthmodelCB
+        txt = cb.currentText()
+        if txt == self.CUSTOM_SET or (txt == self.CUSTOM and not (self.custom_model_dir and
+                                                                  os.path.isdir(self.custom_model_dir))):
+            self._ask_custom_dir()
+            if txt == self.CUSTOM_SET:
+                cb.setCurrentIndex(cb.findText(self.CUSTOM))
+        if self.tw_files.currentRow() >= 0:
+            self.plot_seismogram()
+
+    def _model_name(self):
+        txt = self.phaseMacthmodelCB.currentText()
+        return self.CUSTOM if txt.lower().startswith("custom") else txt
+
+    def _custom_kwargs(self, tr=None):
+        """custom_dir / file_name / pair for noise_processing (only used for "custom")."""
+        name = self._current_file()
+        if name is not None:
+            name = os.path.basename(str(name))
+        pair = None
+        try:
+            pair = (tr if tr is not None else self._last_tr).stats.station
+        except Exception:
+            pass
+        return dict(custom_dir=getattr(self, "custom_model_dir", None), file_name=name, pair=pair)
 
     def _current_file(self):
         try:
@@ -608,16 +668,26 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         # 15-01-2025
         # get dispersion curve
         ns = noise_processing(tr)
-        all_curves = ns.get_disp(self.typeCB.currentText(), self.phaseMacthmodelCB.currentText())
+        self._last_tr = tr
+        if self._model_name() == self.CUSTOM:
+            all_curves = ns.get_disp(self.typeCB.currentText(), self.CUSTOM, **self._custom_kwargs(tr))
+        else:
+            all_curves = ns.get_disp(self.typeCB.currentText(), self._model_name())
         self.all_curves = all_curves
+        if self._model_name() == self.CUSTOM and not all_curves:
+            print("Custom model: no curves for this pair -> no reference curves shown")
 
 
         if self.phase_matchCB.isChecked():
             distance = tr.stats.mseed['geodetic'][0]
             ns = noise_processing(tr)
-            tr_filtered = ns.phase_matched_filter(self.typeCB.currentText(),
-                  self.phaseMacthmodelCB.currentText(), distance, filter_parameter=self.phaseMatchCB.value())
-            tr.data = tr_filtered.data
+            try:
+                kw = self._custom_kwargs(tr) if self._model_name() == self.CUSTOM else {}
+                tr_filtered = ns.phase_matched_filter(self.typeCB.currentText(),
+                      self._model_name(), distance, filter_parameter=self.phaseMatchCB.value(), **kw)
+                tr.data = tr_filtered.data
+            except FileNotFoundError as e:
+                print("Model phase match not applied:", e)
 
         if getattr(self, "pm_on", False) and self._current_file() != getattr(self, "pm_file", None):
             self.pm_on = False           # the filter belongs to another pair
@@ -755,6 +825,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
 
             for i, mode in enumerate(modes):
+                if mode not in all_curves:
+                    continue
                 T = all_curves[mode]["period"]
                 vel = all_curves[mode]["U"]
                 self.canvas_plot1.plot(T, vel, axes_index=0, clear_plot=False,
@@ -790,7 +862,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             along_period = mode in ("triangles", "both")
             for k in range(self.numridgeSB.value() if mode in ("dots", "both") else 0):
                 Ti = self._instantaneous_periods(self.periods, self.group_vel[k])
-                pts = ax.scatter(Ti, self.group_vel[k], c=self.colors[k], marker=".", s=60)
+                pts = ax.scatter(Ti, self.group_vel[k], c=self.colors[k % len(self.colors)], marker=".", s=60)
                 sel = CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.])
                 sel.T_nominal = np.asarray(self.periods, dtype=float)
                 sel.kind = "dots"
@@ -919,7 +991,7 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
 
             for k in range(self.numridgeSB.value()):
 
-                pts = ax.scatter(self.periods, self.group_vel[k], c=self.colors[k], marker=".", s=60)
+                pts = ax.scatter(self.periods, self.group_vel[k], c=self.colors[k % len(self.colors)], marker=".", s=60)
                 self.selectors_group_vel.append(CollectionLassoSelector(ax, pts, [0.5, 0., 0.5, 1.]))
 
 
@@ -1021,9 +1093,10 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         modes = ["fundamental", "first"]
         feature = ["-.", "-"]
 
-        ns = noise_processing(None)
-        all_curves = ns.get_disp(self.typeCB.currentText(), self.phaseMacthmodelCB.currentText())
+        all_curves = getattr(self, "all_curves", None) or {}
         for i, mode in enumerate(modes):
+            if mode not in all_curves:
+                continue
             T = all_curves[mode]["period"]
             vel = all_curves[mode]["PHV"]
             self.canvas_plot1.plot(T, vel, axes_index=0, clear_plot=False,
@@ -1089,6 +1162,8 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         if curves and "fundamental" in curves:
             c_ref_T = np.asarray(curves["fundamental"]["period"], dtype=float)
             c_ref = np.asarray(curves["fundamental"]["PHV"], dtype=float)
+            okr = np.isfinite(c_ref_T) & np.isfinite(c_ref)          # custom files: empty fields
+            c_ref_T, c_ref = (c_ref_T[okr], c_ref[okr]) if okr.sum() >= 2 else (None, None)
         branches, j_values, _ = dcore.phase_velocity_branches(T, U, phi, self.dist, piover4=+1.0,
                                                               c_ref_periods=c_ref_T, c_ref=c_ref,
                                                               n_branches=n_branches,
@@ -1241,6 +1316,10 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
             return
         T = np.asarray(curves["fundamental"]["period"], dtype=float)
         c = np.asarray(curves["fundamental"]["PHV"], dtype=float)
+        okc = np.isfinite(T) & np.isfinite(c)
+        T, c = T[okc], c[okc]
+        if len(T) < 2:
+            return
         for n, ls in ((2.0, "--"), (3.0, ":")):
             tl = dcore.far_field_period(dist_km, T, c, n)
             if np.isfinite(tl):
@@ -1271,6 +1350,12 @@ class FrequencyTimeFrame(pw.QWidget, UiFrequencyTime):
         for j in range(dim):
 
             peaks, properties = find_peaks(scalogram2[:,j], height = height, threshold=-5, distance = distance)
+            # strongest maxima first, so that the ridges kept are the strongest ones
+            # (find_peaks returns them in velocity order)
+            if len(peaks) > 0:
+                o = np.argsort(properties['peak_heights'])[::-1]
+                peaks = peaks[o]
+                properties = {key: np.asarray(val)[o] for key, val in properties.items()}
 
             for k in range(num_ridges):
 
